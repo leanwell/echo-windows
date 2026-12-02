@@ -1,0 +1,880 @@
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    Animation, AnimationExt as _, AnyElement, App, Bounds, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, ObjectFit, ParentElement, Pixels, Point, RenderImage, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage as _, canvas, div,
+    ease_out_quint, img, linear_color_stop, linear_gradient, point, px, relative, rgba, svg,
+};
+
+use crate::ui::theme::{self, s, sf};
+
+pub type CardAction = Box<dyn Fn(&mut App) + 'static>;
+pub type CardMoreAction = Box<dyn Fn(Point<Pixels>, &mut App) + 'static>;
+pub type HoverCardFn = Rc<dyn Fn(Option<String>, &mut App) + 'static>;
+
+pub struct ContextMenuItem {
+    pub label: SharedString,
+    pub on_click: CardAction,
+}
+
+pub struct ContextMenuRequest {
+    pub title: String,
+    pub position: Point<Pixels>,
+    pub items: Vec<ContextMenuItem>,
+}
+
+pub type OpenContextMenuFn = Rc<dyn Fn(ContextMenuRequest, &mut App) + 'static>;
+
+#[derive(Default)]
+pub struct CardHoverState {
+    pub active_id: Option<String>,
+    pub prev_id: Option<String>,
+    pub generation: u64,
+}
+
+impl CardHoverState {
+    pub fn set_hovered(&mut self, next: Option<String>) -> bool {
+        if self.active_id == next {
+            return false;
+        }
+        self.prev_id = self.active_id.take();
+        self.active_id = next;
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+}
+
+pub struct CarouselScrollState {
+    pub handle: ScrollHandle,
+    pub bar_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub dragging: Rc<Cell<bool>>,
+}
+
+impl CarouselScrollState {
+    pub fn new() -> Self {
+        Self {
+            handle: ScrollHandle::new(),
+            bar_bounds: Rc::new(Cell::new(None)),
+            dragging: Rc::new(Cell::new(false)),
+        }
+    }
+}
+
+pub struct CarouselCardData {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub image: Option<Arc<RenderImage>>,
+    pub is_saved: Option<bool>,
+    pub on_open: CardAction,
+    pub on_toggle_save: Option<CardAction>,
+    pub on_more: Option<CardMoreAction>,
+}
+
+pub enum SectionStatus<'a> {
+    Loading,
+    Empty(&'a str),
+    Error {
+        message: &'a str,
+        on_retry: Box<dyn Fn(&mut App) + 'static>,
+    },
+    Ready(Vec<CarouselCardData>),
+}
+
+fn apply_scrollbar_drag(
+    mouse_x: Pixels,
+    bounds: Bounds<Pixels>,
+    thumb_frac: f32,
+    handle: &ScrollHandle,
+) {
+    let width = f32::from(bounds.size.width).max(1.0);
+    let raw_frac = ((f32::from(mouse_x) - f32::from(bounds.origin.x)) / width).clamp(0.0, 1.0);
+    let travel = (1.0 - thumb_frac).max(0.001);
+    let scroll_frac = ((raw_frac - thumb_frac * 0.5) / travel).clamp(0.0, 1.0);
+    let max_w = f32::from(handle.max_offset().width).max(0.0);
+    let current = handle.offset();
+    handle.set_offset(point(px(-(scroll_frac * max_w)), current.y));
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_grid_section(
+    section_id: &'static str,
+    title: &'static str,
+    viewport_width: Pixels,
+    hover_state: &CardHoverState,
+    on_hover_card: &HoverCardFn,
+    status: SectionStatus<'_>,
+    scale: f32,
+) -> AnyElement {
+    let avail_w = (f32::from(viewport_width) - 2.0 * sf(33.0, scale) - 18.0).max(320.0);
+    let gap = sf(22.0, scale);
+    let target_w = sf(220.0, scale);
+    let cols = ((avail_w + gap) / (target_w + gap)).floor().clamp(2.0, 7.0) as usize;
+    let card_w = (avail_w - gap * ((cols - 1) as f32)) / (cols as f32);
+    let card_size = px(card_w);
+
+    let header = div()
+        .w_full()
+        .text_size(s(28.0, scale))
+        .font_weight(FontWeight::BOLD)
+        .text_color(theme::text_primary())
+        .child(title);
+
+    let body: AnyElement = match status {
+        SectionStatus::Loading => div()
+            .flex()
+            .flex_row()
+            .gap(px(gap))
+            .children((0..cols).map(|i| {
+                div()
+                    .id(SharedString::from(format!("{section_id}-grid-skel-{i}")))
+                    .flex_none()
+                    .size(card_size)
+                    .rounded(s(8.0, scale))
+                    .bg(theme::glass_surface())
+                    .border_1()
+                    .border_color(theme::glass_border())
+                    .flex()
+                    .items_end()
+                    .p(s(16.0, scale))
+                    .child(
+                        div()
+                            .w(s(120.0, scale))
+                            .h(s(14.0, scale))
+                            .rounded(s(6.0, scale))
+                            .bg(theme::active_pill()),
+                    )
+            }))
+            .into_any_element(),
+        SectionStatus::Empty(msg) => div()
+            .w_full()
+            .h(s(200.0, scale))
+            .rounded(s(10.0, scale))
+            .bg(theme::glass_surface())
+            .border_1()
+            .border_color(theme::glass_border())
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(s(24.0, scale))
+            .child(
+                div()
+                    .text_size(s(15.0, scale))
+                    .text_color(theme::text_secondary())
+                    .child(msg.to_string()),
+            )
+            .into_any_element(),
+        SectionStatus::Error { message, on_retry } => div()
+            .w_full()
+            .h(s(200.0, scale))
+            .rounded(s(10.0, scale))
+            .bg(theme::glass_surface())
+            .border_1()
+            .border_color(theme::error_border())
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(s(12.0, scale))
+            .px(s(24.0, scale))
+            .child(
+                div()
+                    .text_size(s(15.0, scale))
+                    .text_color(theme::text_primary())
+                    .child(message.to_string()),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("{section_id}-grid-retry")))
+                    .px(s(18.0, scale))
+                    .py(s(8.0, scale))
+                    .rounded(s(18.0, scale))
+                    .bg(theme::active_pill())
+                    .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
+                    .cursor_pointer()
+                    .text_size(s(14.0, scale))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_primary())
+                    .on_click(move |_, _, cx| on_retry(cx))
+                    .child("Retry"),
+            )
+            .into_any_element(),
+        SectionStatus::Ready(cards) => {
+            if cards.is_empty() {
+                div()
+                    .w_full()
+                    .h(s(180.0, scale))
+                    .rounded(s(10.0, scale))
+                    .bg(theme::glass_surface())
+                    .border_1()
+                    .border_color(theme::glass_border())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_size(s(15.0, scale))
+                            .text_color(theme::text_secondary())
+                            .child("Nothing to show here yet."),
+                    )
+                    .into_any_element()
+            } else {
+                let mut rows: Vec<Vec<(usize, CarouselCardData)>> = Vec::new();
+                for (idx, card) in cards.into_iter().enumerate() {
+                    if idx % cols == 0 {
+                        rows.push(Vec::with_capacity(cols));
+                    }
+                    if let Some(last) = rows.last_mut() {
+                        last.push((idx, card));
+                    }
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(gap))
+                    .w_full()
+                    .children(rows.into_iter().map(|row| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(gap))
+                            .w_full()
+                            .children(row.into_iter().map(|(idx, card)| {
+                                render_card_with_size(
+                                    section_id,
+                                    idx,
+                                    card,
+                                    hover_state,
+                                    on_hover_card,
+                                    card_size,
+                                    scale,
+                                )
+                            }))
+                    }))
+                    .into_any_element()
+            }
+        }
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(s(18.0, scale))
+        .w_full()
+        .child(header)
+        .child(body)
+        .into_any_element()
+}
+
+pub fn render_carousel_section(
+    section_id: &'static str,
+    title: &'static str,
+    scroll: &CarouselScrollState,
+    hover_state: &CardHoverState,
+    on_hover_card: &HoverCardFn,
+    status: SectionStatus<'_>,
+    scale: f32,
+) -> AnyElement {
+    let scroll_handle = &scroll.handle;
+    let max_x = f32::from(scroll_handle.max_offset().width).max(0.0);
+    let cur_x = (-f32::from(scroll_handle.offset().x)).clamp(0.0, max_x);
+    let has_scrollable_cards =
+        matches!(&status, SectionStatus::Ready(cards) if !cards.is_empty()) && max_x > 1.0;
+
+    let can_prev = has_scrollable_cards && cur_x > 0.5;
+    let can_next = has_scrollable_cards && cur_x < max_x - 0.5;
+    let scroll_step = sf(556.0, scale);
+
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .child(
+            div()
+                .text_size(s(30.0, scale))
+                .font_weight(FontWeight::BOLD)
+                .text_color(theme::text_primary())
+                .child(title),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(s(20.0, scale))
+                .child(chevron_button(
+                    SharedString::from(format!("{section_id}-prev")),
+                    "icons/chevron-left.svg",
+                    scroll_handle.clone(),
+                    scroll_step,
+                    can_prev,
+                    scale,
+                ))
+                .child(chevron_button(
+                    SharedString::from(format!("{section_id}-next")),
+                    "icons/chevron-right.svg",
+                    scroll_handle.clone(),
+                    -scroll_step,
+                    can_next,
+                    scale,
+                )),
+        );
+
+    let card_size = s(240.0, scale);
+    let card_radius = s(8.0, scale);
+    let card_gap = s(32.0, scale);
+
+    let body: AnyElement = match status {
+        SectionStatus::Loading => div()
+            .flex()
+            .flex_row()
+            .gap(card_gap)
+            .overflow_hidden()
+            .children((0..5).map(|i| {
+                div()
+                    .id(SharedString::from(format!("{section_id}-skel-{i}")))
+                    .flex_none()
+                    .size(card_size)
+                    .rounded(card_radius)
+                    .bg(theme::glass_surface())
+                    .border_1()
+                    .border_color(theme::glass_border())
+                    .flex()
+                    .items_end()
+                    .p(s(16.0, scale))
+                    .child(
+                        div()
+                            .w(s(140.0, scale))
+                            .h(s(16.0, scale))
+                            .rounded(s(6.0, scale))
+                            .bg(theme::active_pill()),
+                    )
+            }))
+            .into_any_element(),
+        SectionStatus::Empty(msg) => div()
+            .w_full()
+            .h(card_size)
+            .rounded(s(10.0, scale))
+            .bg(theme::glass_surface())
+            .border_1()
+            .border_color(theme::glass_border())
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(s(24.0, scale))
+            .child(
+                div()
+                    .text_size(s(16.0, scale))
+                    .text_color(theme::text_secondary())
+                    .child(msg.to_string()),
+            )
+            .into_any_element(),
+        SectionStatus::Error { message, on_retry } => div()
+            .w_full()
+            .h(card_size)
+            .rounded(s(10.0, scale))
+            .bg(theme::glass_surface())
+            .border_1()
+            .border_color(theme::error_border())
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(s(12.0, scale))
+            .px(s(24.0, scale))
+            .child(
+                div()
+                    .text_size(s(15.0, scale))
+                    .text_color(theme::text_primary())
+                    .child(message.to_string()),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("{section_id}-retry")))
+                    .px(s(18.0, scale))
+                    .py(s(8.0, scale))
+                    .rounded(s(18.0, scale))
+                    .bg(theme::active_pill())
+                    .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
+                    .cursor_pointer()
+                    .text_size(s(14.0, scale))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_primary())
+                    .on_click(move |_, _, cx| on_retry(cx))
+                    .child("Retry"),
+            )
+            .into_any_element(),
+        SectionStatus::Ready(cards) => {
+            if cards.is_empty() {
+                div()
+                    .w_full()
+                    .h(card_size)
+                    .rounded(s(10.0, scale))
+                    .bg(theme::glass_surface())
+                    .border_1()
+                    .border_color(theme::glass_border())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_size(s(16.0, scale))
+                            .text_color(theme::text_secondary())
+                            .child("Nothing to show here yet."),
+                    )
+                    .into_any_element()
+            } else {
+                let thumb_frac = if max_x > 1.0 {
+                    (900.0 / (900.0 + max_x)).clamp(0.18, 0.75)
+                } else {
+                    1.0
+                };
+                let thumb_left_frac = if max_x > 1.0 {
+                    (cur_x / max_x) * (1.0 - thumb_frac)
+                } else {
+                    0.0
+                };
+
+                let bar_bounds_cell = scroll.bar_bounds.clone();
+                let dragging_cell = scroll.dragging.clone();
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(s(12.0, scale))
+                    .w_full()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{section_id}-strip")))
+                            .track_scroll(scroll_handle)
+                            .overflow_x_scroll()
+                            .on_scroll_wheel({
+                                let handle = scroll_handle.clone();
+                                move |event, window, cx| {
+                                    let delta = event.delta.pixel_delta(px(48.0));
+                                    let horiz = if delta.x.abs() > px(0.5) {
+                                        f32::from(delta.x)
+                                    } else if event.modifiers.shift {
+                                        f32::from(delta.y)
+                                    } else {
+                                        0.0
+                                    };
+                                    if horiz.abs() > 0.5 {
+                                        let current = handle.offset();
+                                        let max_w = f32::from(handle.max_offset().width).max(0.0);
+                                        let next_x =
+                                            (f32::from(current.x) + horiz).clamp(-max_w, 0.0);
+                                        handle.set_offset(point(px(next_x), current.y));
+                                        window.refresh();
+                                        cx.stop_propagation();
+                                    }
+                                }
+                            })
+                            .flex()
+                            .flex_row()
+                            .gap(card_gap)
+                            .w_full()
+                            .children(cards.into_iter().enumerate().map(|(idx, card)| {
+                                render_card(
+                                    section_id,
+                                    idx,
+                                    card,
+                                    hover_state,
+                                    on_hover_card,
+                                    scale,
+                                )
+                            })),
+                    )
+                    .when(max_x > 1.0, |col| {
+                        col.child(
+                            div()
+                                .id(SharedString::from(format!("{section_id}-scrollbar")))
+                                .w_full()
+                                .h(s(14.0, scale))
+                                .flex()
+                                .items_center()
+                                .relative()
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, {
+                                    let bounds_cell = bar_bounds_cell.clone();
+                                    let drag_cell = dragging_cell.clone();
+                                    let handle = scroll_handle.clone();
+                                    move |event, window, cx| {
+                                        drag_cell.set(true);
+                                        if let Some(bounds) = bounds_cell.get() {
+                                            apply_scrollbar_drag(
+                                                event.position.x,
+                                                bounds,
+                                                thumb_frac,
+                                                &handle,
+                                            );
+                                            window.refresh();
+                                        }
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .on_mouse_move({
+                                    let bounds_cell = bar_bounds_cell.clone();
+                                    let drag_cell = dragging_cell.clone();
+                                    let handle = scroll_handle.clone();
+                                    move |event, window, _| {
+                                        if event.dragging()
+                                            && drag_cell.get()
+                                            && let Some(bounds) = bounds_cell.get()
+                                        {
+                                            apply_scrollbar_drag(
+                                                event.position.x,
+                                                bounds,
+                                                thumb_frac,
+                                                &handle,
+                                            );
+                                            window.refresh();
+                                        }
+                                    }
+                                })
+                                .on_mouse_up(MouseButton::Left, {
+                                    let drag_cell = dragging_cell.clone();
+                                    move |_, _, _| drag_cell.set(false)
+                                })
+                                .on_mouse_up_out(MouseButton::Left, {
+                                    let drag_cell = dragging_cell.clone();
+                                    move |_, _, _| drag_cell.set(false)
+                                })
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(s(6.0, scale))
+                                        .rounded(s(3.0, scale))
+                                        .bg(theme::scroll_track())
+                                        .relative()
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top(px(0.0))
+                                                .bottom(px(0.0))
+                                                .left(relative(thumb_left_frac))
+                                                .w(relative(thumb_frac))
+                                                .rounded(s(3.0, scale))
+                                                .bg(theme::scroll_thumb()),
+                                        ),
+                                )
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| {
+                                            bar_bounds_cell.set(Some(bounds));
+                                        },
+                                        |_, _, _, _| {},
+                                    )
+                                    .size_full()
+                                    .absolute()
+                                    .inset_0(),
+                                ),
+                        )
+                    })
+                    .into_any_element()
+            }
+        }
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(s(18.0, scale))
+        .w_full()
+        .child(header)
+        .child(body)
+        .into_any_element()
+}
+
+fn chevron_button(
+    id: SharedString,
+    icon_path: &'static str,
+    scroll_handle: ScrollHandle,
+    delta_x: f32,
+    enabled: bool,
+    scale: f32,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .size(s(38.0, scale))
+        .rounded(s(19.0, scale))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(enabled, |el| {
+            el.hover(|s_el| s_el.bg(theme::glass_surface_hover()))
+                .cursor_pointer()
+                .on_click(move |_, window, _| {
+                    let current = scroll_handle.offset();
+                    let max_w = f32::from(scroll_handle.max_offset().width).max(0.0);
+                    let next_x = (f32::from(current.x) + delta_x).clamp(-max_w, 0.0);
+                    scroll_handle.set_offset(point(px(next_x), current.y));
+                    window.refresh();
+                })
+        })
+        .child(
+            svg()
+                .path(icon_path)
+                .size(s(32.0, scale))
+                .text_color(if enabled {
+                    theme::text_primary()
+                } else {
+                    theme::icon_disabled()
+                }),
+        )
+}
+
+fn render_card(
+    section_id: &str,
+    idx: usize,
+    card: CarouselCardData,
+    hover_state: &CardHoverState,
+    on_hover_card: &HoverCardFn,
+    scale: f32,
+) -> impl IntoElement {
+    render_card_with_size(
+        section_id,
+        idx,
+        card,
+        hover_state,
+        on_hover_card,
+        s(240.0, scale),
+        scale,
+    )
+}
+
+fn render_card_with_size(
+    section_id: &str,
+    idx: usize,
+    card: CarouselCardData,
+    hover_state: &CardHoverState,
+    on_hover_card: &HoverCardFn,
+    card_size: Pixels,
+    scale: f32,
+) -> impl IntoElement {
+    let on_open = card.on_open;
+    let on_toggle_save = card.on_toggle_save;
+    let on_more = card.on_more;
+    let is_saved = card.is_saved.unwrap_or(false);
+    let card_key = format!("{section_id}-card-{idx}-{}", card.id);
+    let card_id = SharedString::from(card_key.clone());
+    let card_radius = s(8.0, scale);
+
+    let is_hovered = hover_state.active_id.as_deref() == Some(card_key.as_str());
+    let was_hovered = hover_state.prev_id.as_deref() == Some(card_key.as_str());
+    let hover_gen = hover_state.generation;
+
+    let hover_gradient: Option<AnyElement> = if is_hovered {
+        Some(
+            div()
+                .id(SharedString::from(format!("{card_key}-hover-in-{hover_gen}")))
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(relative(0.60))
+                .bg(theme::card_hover_black())
+                .with_animation(
+                    SharedString::from(format!("card-in-{card_key}-{hover_gen}")),
+                    Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
+                    |el, delta| el.opacity(delta),
+                )
+                .into_any_element(),
+        )
+    } else if was_hovered {
+        Some(
+            div()
+                .id(SharedString::from(format!("{card_key}-hover-out-{hover_gen}")))
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(relative(0.60))
+                .bg(theme::card_hover_black())
+                .with_animation(
+                    SharedString::from(format!("card-out-{card_key}-{hover_gen}")),
+                    Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
+                    |el, delta| el.opacity(1.0 - delta),
+                )
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+
+    div()
+        .id(card_id)
+        .flex_none()
+        .size(card_size)
+        .rounded(card_radius)
+        .bg(theme::glass_surface())
+        .border_1()
+        .border_color(if is_hovered {
+            theme::focus_ring()
+        } else {
+            theme::glass_border()
+        })
+        .overflow_hidden()
+        .relative()
+        .cursor_pointer()
+        .on_hover({
+            let key = card_key;
+            let cb = on_hover_card.clone();
+            move |hovered, _, cx| {
+                cb(if *hovered { Some(key.clone()) } else { None }, cx);
+            }
+        })
+        .on_click(move |_, _, cx| on_open(cx))
+        .when_some(card.image, |el, render_img| {
+            el.child(
+                img(render_img)
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .rounded(card_radius),
+            )
+        })
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(relative(0.42))
+                .bg(linear_gradient(
+                    0.0,
+                    linear_color_stop(rgba(0x0E0B18B8), 0.0),
+                    linear_color_stop(rgba(0x0E0B1800), 1.0),
+                )),
+        )
+        .when_some(hover_gradient, |el, grad| el.child(grad))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .px(s(12.0, scale))
+                .pb(s(10.0, scale))
+                .pt(s(12.0, scale))
+                .flex()
+                .flex_row()
+                .items_end()
+                .justify_between()
+                .gap(s(6.0, scale))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(0.0))
+                        .child(
+                            div()
+                                .text_size(s(15.0, scale))
+                                .line_height(relative(1.15))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .truncate()
+                                .child(card.title),
+                        )
+                        .child(
+                            div()
+                                .text_size(s(13.0, scale))
+                                .line_height(relative(1.15))
+                                .text_color(theme::text_secondary())
+                                .truncate()
+                                .child(card.subtitle),
+                        ),
+                )
+                .when(on_toggle_save.is_some() || on_more.is_some(), |row| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(s(4.0, scale))
+                            .when_some(on_toggle_save, |actions, save_cb| {
+                                actions.child(
+                                    div()
+                                        .id(SharedString::from(format!("{section_id}-save-{idx}")))
+                                        .size(s(28.0, scale))
+                                        .rounded(s(14.0, scale))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(if is_saved {
+                                            theme::active_pill()
+                                        } else {
+                                            rgba(0x00000033)
+                                        })
+                                        .hover(|s_el| s_el.bg(theme::active_pill()))
+                                        .cursor_pointer()
+                                        .tooltip(move |_, cx| {
+                                            theme::TooltipPill::build(
+                                                if is_saved { "Saved" } else { "Save" },
+                                                scale,
+                                                cx,
+                                            )
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            save_cb(cx);
+                                        })
+                                        .child(
+                                            svg()
+                                                .path(if is_saved {
+                                                    "icons/save-filled.svg"
+                                                } else {
+                                                    "icons/save.svg"
+                                                })
+                                                .size(s(16.0, scale))
+                                                .text_color(theme::text_primary()),
+                                        ),
+                                )
+                            })
+                            .when_some(on_more, |actions, more_cb| {
+                                actions.child(
+                                    div()
+                                        .id(SharedString::from(format!("{section_id}-more-{idx}")))
+                                        .size(s(28.0, scale))
+                                        .rounded(s(14.0, scale))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(rgba(0x00000033))
+                                        .hover(|s_el| s_el.bg(theme::active_pill()))
+                                        .cursor_pointer()
+                                        .tooltip(move |_, cx| {
+                                            theme::TooltipPill::build("More options", scale, cx)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(move |event, _, cx| {
+                                            cx.stop_propagation();
+                                            more_cb(event.position(), cx);
+                                        })
+                                        .child(
+                                            svg()
+                                                .path("icons/more.svg")
+                                                .size(s(16.0, scale))
+                                                .text_color(theme::text_primary()),
+                                        ),
+                                )
+                            }),
+                    )
+                }),
+        )
+}
