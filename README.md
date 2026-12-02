@@ -18,7 +18,7 @@ Echo brings native GPU-rendered playback, real-time audio-reactive shaders, and 
 - **Saved Collection**: Local SQLite persistence for saved tracks, albums, and playlists, plus image and lyrics disk/LRU caching.
 
 ### Playback, Crossfade & System Integration
-- **Pure-Rust Streaming**: Resolves M4A/AAC streams using pure-Rust `VisionOS` InnerTube extraction and `rustypipe` with automatic chunked range retries and an optional `yt-dlp` fallback.
+- **Pure-Rust Streaming**: Resolves M4A/AAC streams using pure-Rust InnerTube extraction and `rustypipe` with automatic chunked range retries and an optional `yt-dlp` fallback.
 - **Equal-Power Crossfade**: Smoothly overlaps outgoing and incoming tracks with configurable duration from `2.1s` to `12.0s` (`10%` to `100%` intensity).
 - **Queue & Playback Controls**: Play/pause, seek, inline volume slider, mute, shuffle, repeat modes (`Off`, `All`, `One`), and drag-and-drop `UP NEXT` queue reordering with live insertion indicators.
 - **Windows Media Controls (SMTC)**: Native Windows System Media Transport Controls integration for hardware media keys and the Windows volume flyout.
