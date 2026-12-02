@@ -1,0 +1,742 @@
+use std::collections::hash_map::DefaultHasher;
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use directories::ProjectDirs;
+use gpui::RenderImage;
+use image::{DynamicImage, Frame, GenericImageView, RgbaImage};
+use lru::LruCache;
+use parking_lot::Mutex;
+use reqwest::Client;
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::error::StorageError;
+use crate::models::{AlbumItem, AmbientPalette, LyricsData, ShaderSettings, Track};
+
+const MAX_MEMORY_IMAGES: usize = 256;
+const MAX_DISK_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+
+pub struct LocalStore {
+    conn: Mutex<Connection>,
+}
+
+impl LocalStore {
+    pub fn open_default() -> Result<Self, StorageError> {
+        let dir = app_data_dir();
+        fs::create_dir_all(&dir)?;
+        let db_path = dir.join("echo.db");
+        let conn = Connection::open(db_path)?;
+        let store = Self {
+            conn: Mutex::new(conn),
+        };
+        store.init_schema(true)?;
+        Ok(store)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        let conn = Connection::open_in_memory()?;
+        let store = Self {
+            conn: Mutex::new(conn),
+        };
+        store.init_schema(false)?;
+        Ok(store)
+    }
+
+    fn init_schema(&self, enable_wal: bool) -> Result<(), StorageError> {
+        let conn = self.conn.lock();
+        if enable_wal {
+            let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        }
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS saved_tracks (
+                id TEXT PRIMARY KEY,
+                json TEXT NOT NULL,
+                saved_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS saved_albums (
+                id TEXT PRIMARY KEY,
+                json TEXT NOT NULL,
+                saved_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS play_history (
+                track_id TEXT PRIMARY KEY,
+                json TEXT NOT NULL,
+                play_count INTEGER NOT NULL,
+                last_played INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS lyrics_cache (
+                video_id TEXT PRIMARY KEY,
+                json TEXT NOT NULL,
+                cached_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    pub fn save_track(&self, track: &Track) -> Result<(), StorageError> {
+        let json = serde_json::to_string(track)?;
+        let now = unix_now();
+        self.conn.lock().execute(
+            "INSERT OR REPLACE INTO saved_tracks (id, json, saved_at) VALUES (?1, ?2, ?3)",
+            params![track.id, json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_saved_track(&self, track_id: &str) -> Result<(), StorageError> {
+        self.conn
+            .lock()
+            .execute("DELETE FROM saved_tracks WHERE id = ?1", params![track_id])?;
+        Ok(())
+    }
+
+    pub fn list_saved_tracks(&self) -> Result<Vec<Track>, StorageError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT json FROM saved_tracks ORDER BY saved_at DESC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for json in rows.flatten() {
+            if let Ok(track) = serde_json::from_str::<Track>(&json) {
+                out.push(track);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_album(&self, album: &AlbumItem) -> Result<(), StorageError> {
+        let json = serde_json::to_string(album)?;
+        let now = unix_now();
+        self.conn.lock().execute(
+            "INSERT OR REPLACE INTO saved_albums (id, json, saved_at) VALUES (?1, ?2, ?3)",
+            params![album.id, json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_saved_album(&self, album_id: &str) -> Result<(), StorageError> {
+        self.conn
+            .lock()
+            .execute("DELETE FROM saved_albums WHERE id = ?1", params![album_id])?;
+        Ok(())
+    }
+
+    pub fn list_saved_albums(&self) -> Result<Vec<AlbumItem>, StorageError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT json FROM saved_albums ORDER BY saved_at DESC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for json in rows.flatten() {
+            if let Ok(album) = serde_json::from_str::<AlbumItem>(&json) {
+                out.push(album);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn record_play(&self, track: &Track) -> Result<(), StorageError> {
+        let json = serde_json::to_string(track)?;
+        let now = unix_now();
+        self.conn.lock().execute(
+            "INSERT INTO play_history (track_id, json, play_count, last_played)
+             VALUES (?1, ?2, 1, ?3)
+             ON CONFLICT(track_id) DO UPDATE SET
+               json = excluded.json,
+               play_count = play_history.play_count + 1,
+               last_played = excluded.last_played",
+            params![track.id, json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn top_played_tracks(&self, limit: usize) -> Result<Vec<Track>, StorageError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT json FROM play_history ORDER BY play_count DESC, last_played DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for json in rows.flatten() {
+            if let Ok(track) = serde_json::from_str::<Track>(&json) {
+                out.push(track);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_cached_lyrics(&self, video_id: &str) -> Result<Option<LyricsData>, StorageError> {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT json FROM lyrics_cache WHERE video_id = ?1",
+                params![video_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|s| serde_json::from_str::<LyricsData>(&s).ok()))
+    }
+
+    pub fn put_cached_lyrics(&self, video_id: &str, data: &LyricsData) -> Result<(), StorageError> {
+        let json = serde_json::to_string(data)?;
+        let now = unix_now();
+        self.conn.lock().execute(
+            "INSERT OR REPLACE INTO lyrics_cache (video_id, json, cached_at) VALUES (?1, ?2, ?3)",
+            params![video_id, json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, StorageError> {
+        let conn = self.conn.lock();
+        let val = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), StorageError> {
+        self.conn.lock().execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+}
+
+pub struct ImageCache {
+    memory: Mutex<LruCache<String, Arc<RenderImage>>>,
+    inflight: Mutex<std::collections::HashSet<String>>,
+    disk_dir: PathBuf,
+    client: Client,
+}
+
+pub struct ActiveArtwork {
+    pub hi_res: Arc<RenderImage>,
+    pub blurred_frames: Arc<RenderImage>,
+    pub source_img: Arc<DynamicImage>,
+    pub cover_luminance: f32,
+    pub palette: AmbientPalette,
+}
+
+impl ImageCache {
+    pub fn new() -> Self {
+        let disk_dir = app_cache_dir().join("images");
+        let _ = fs::create_dir_all(&disk_dir);
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(12))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+
+        Self {
+            memory: Mutex::new(LruCache::new(
+                NonZeroUsize::new(MAX_MEMORY_IMAGES).unwrap_or(NonZeroUsize::MIN),
+            )),
+            inflight: Mutex::new(std::collections::HashSet::new()),
+            disk_dir,
+            client,
+        }
+    }
+
+    pub fn get_cached(&self, url: &str) -> Option<Arc<RenderImage>> {
+        self.memory.lock().get(url).cloned()
+    }
+
+    pub fn mark_inflight(&self, url: &str) -> bool {
+        let mut inflight = self.inflight.lock();
+        if inflight.contains(url) {
+            false
+        } else {
+            inflight.insert(url.to_string());
+            true
+        }
+    }
+
+    pub fn clear_inflight(&self, url: &str) {
+        self.inflight.lock().remove(url);
+    }
+
+    async fn fetch_or_read_disk(&self, cache_key: &str, url: &str) -> Option<Vec<u8>> {
+        let disk_path = self.disk_dir.join(format!("{:016x}.img", hash_str(cache_key)));
+        if let Ok(cached) = tokio::fs::read(&disk_path).await {
+            return Some(cached);
+        }
+        let resp = self.client.get(url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let downloaded = resp.bytes().await.ok()?.to_vec();
+        let _ = tokio::fs::write(&disk_path, &downloaded).await;
+        prune_disk_cache(&self.disk_dir, MAX_DISK_IMAGE_BYTES);
+        Some(downloaded)
+    }
+
+    pub async fn load_image(
+        &self,
+        url: &str,
+        max_dim: u32,
+        compute_palette: bool,
+    ) -> Option<(Arc<RenderImage>, Option<AmbientPalette>)> {
+        let bytes = self.fetch_or_read_disk(url, url).await?;
+
+        let decoded = tokio::task::spawn_blocking(move || {
+            let dyn_img = image::load_from_memory(&bytes).ok()?;
+            let palette = if compute_palette {
+                Some(extract_ambient_palette(&dyn_img))
+            } else {
+                None
+            };
+            let resized = if dyn_img.width() > max_dim || dyn_img.height() > max_dim {
+                dyn_img.thumbnail(max_dim, max_dim)
+            } else {
+                dyn_img
+            };
+            let render_img = Arc::new(RenderImage::new(vec![rgba_image_to_frame(resized.into_rgba8())]));
+            Some((render_img, palette))
+        })
+        .await
+        .ok()??;
+
+        self.memory.lock().put(url.to_string(), decoded.0.clone());
+        Some(decoded)
+    }
+
+    pub async fn load_active_artwork(
+        &self,
+        url: &str,
+        shader: ShaderSettings,
+    ) -> Option<ActiveArtwork> {
+        let hi_url = crate::services::ytm::upgrade_artwork_url(url, 600);
+        let cache_key = format!("hi:{hi_url}");
+        let bytes = match self.fetch_or_read_disk(&cache_key, &hi_url).await {
+            Some(b) => b,
+            None => self.fetch_or_read_disk(url, url).await?,
+        };
+
+        let decoded = tokio::task::spawn_blocking(move || {
+            let dyn_img = image::load_from_memory(&bytes).ok()?;
+            let palette = extract_ambient_palette(&dyn_img);
+            let cover_luminance = compute_cover_luminance(&dyn_img);
+            let hi_img = if dyn_img.width() > 640 || dyn_img.height() > 640 {
+                dyn_img.thumbnail(640, 640)
+            } else {
+                dyn_img.clone()
+            };
+            let hi_res = Arc::new(RenderImage::new(vec![rgba_image_to_frame(hi_img.into_rgba8())]));
+            let blurred_frames = build_shader_frames(&dyn_img, shader);
+            Some(ActiveArtwork {
+                hi_res,
+                blurred_frames,
+                source_img: Arc::new(dyn_img),
+                cover_luminance,
+                palette,
+            })
+        })
+        .await
+        .ok()??;
+
+        self.memory.lock().put(cache_key, decoded.hi_res.clone());
+        Some(decoded)
+    }
+}
+
+pub fn build_frosted_backdrop(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let dyn_img = image::load_from_memory(bytes).ok()?;
+    let small = dyn_img.thumbnail(480, 320).into_rgba8();
+    let blurred = image::imageops::fast_blur(&small, 17.0);
+    Some(Arc::new(RenderImage::new(vec![rgba_image_to_frame(blurred)])))
+}
+
+fn boost_saturation_pixel(px: &mut image::Rgba<u8>, factor: f32) {
+    let r = f32::from(px[0]) / 255.0;
+    let g = f32::from(px[1]) / 255.0;
+    let b = f32::from(px[2]) / 255.0;
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    px[0] = ((luma + (r - luma) * factor).clamp(0.0, 1.0) * 255.0) as u8;
+    px[1] = ((luma + (g - luma) * factor).clamp(0.0, 1.0) * 255.0) as u8;
+    px[2] = ((luma + (b - luma) * factor).clamp(0.0, 1.0) * 255.0) as u8;
+}
+
+fn sample_bilinear(img: &RgbaImage, sx: f32, sy: f32) -> image::Rgba<u8> {
+    let max_x = (img.width() - 1) as f32;
+    let max_y = (img.height() - 1) as f32;
+    let cx = sx.clamp(0.0, max_x);
+    let cy = sy.clamp(0.0, max_y);
+    let x0 = cx.floor() as u32;
+    let y0 = cy.floor() as u32;
+    let x1 = (x0 + 1).min(img.width() - 1);
+    let y1 = (y0 + 1).min(img.height() - 1);
+    let fx = cx - x0 as f32;
+    let fy = cy - y0 as f32;
+
+    let p00 = img.get_pixel(x0, y0);
+    let p10 = img.get_pixel(x1, y0);
+    let p01 = img.get_pixel(x0, y1);
+    let p11 = img.get_pixel(x1, y1);
+
+    let mut out = [0u8; 4];
+    for c in 0..4 {
+        let top = f32::from(p00[c]) * (1.0 - fx) + f32::from(p10[c]) * fx;
+        let bot = f32::from(p01[c]) * (1.0 - fx) + f32::from(p11[c]) * fx;
+        out[c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+    }
+    image::Rgba(out)
+}
+
+fn compute_cover_luminance(img: &DynamicImage) -> f32 {
+    let thumb = img.thumbnail(16, 16);
+    let mut sum = 0.0f32;
+    let mut count = 0u32;
+    for (_, _, px) in thumb.pixels() {
+        let r = f32::from(px[0]) / 255.0;
+        let g = f32::from(px[1]) / 255.0;
+        let b = f32::from(px[2]) / 255.0;
+        sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        count += 1;
+    }
+    if count == 0 { 0.0 } else { sum / count as f32 }
+}
+
+pub fn build_shader_frames(img: &DynamicImage, shader: ShaderSettings) -> Arc<RenderImage> {
+    const SIZE: u32 = 72;
+    const FRAMES: usize = 180;
+    let mut small = img
+        .resize_exact(SIZE, SIZE, image::imageops::FilterType::Triangle)
+        .into_rgba8();
+    let sat = shader.saturation.clamp(0.5, 2.0);
+    for px in small.pixels_mut() {
+        boost_saturation_pixel(px, sat);
+    }
+    let sigma = (1.0 + (shader.blur_passes.clamp(1, 16) as f32) * 0.75).clamp(1.5, 14.0);
+    let blurred = image::imageops::fast_blur(&small, sigma);
+    let warp_amp = shader.warp_intensity.clamp(0.0, 1.0) * 6.5;
+    let dither = shader.dithering.clamp(0.0, 0.03) * 255.0;
+
+    let center = (SIZE as f32 - 1.0) * 0.5;
+    // Zoom deep into interior pixels so rotated and warped samples never touch border clamping.
+    let inv_zoom = 1.0 / 1.82;
+
+    let mut frames = Vec::with_capacity(FRAMES);
+    for idx in 0..FRAMES {
+        let angle = (idx as f32) * std::f32::consts::TAU / (FRAMES as f32);
+        let (sin_a, cos_a) = angle.sin_cos();
+        let mut out = RgbaImage::new(SIZE, SIZE);
+        for y in 0..SIZE {
+            let dy = (y as f32 - center) * inv_zoom;
+            for x in 0..SIZE {
+                let dx = (x as f32 - center) * inv_zoom;
+                let mut sx = dx * cos_a - dy * sin_a + center;
+                let mut sy = dx * sin_a + dy * cos_a + center;
+                if warp_amp > 0.01 {
+                    let phase_x = (sx * 0.09) + angle;
+                    let phase_y = (sy * 0.09) - angle;
+                    sx += phase_y.sin() * warp_amp;
+                    sy += phase_x.cos() * warp_amp;
+                }
+                let mut px = sample_bilinear(&blurred, sx, sy);
+                if dither > 0.01 {
+                    let hash = ((x.wrapping_mul(73856093)
+                        ^ y.wrapping_mul(19349663)
+                        ^ (idx as u32).wrapping_mul(83492791))
+                        & 0xFF) as f32
+                        / 255.0
+                        - 0.5;
+                    let delta = hash * dither * 2.0;
+                    for c in 0..3 {
+                        px[c] = (f32::from(px[c]) + delta).clamp(0.0, 255.0) as u8;
+                    }
+                }
+                out.put_pixel(x, y, px);
+            }
+        }
+        frames.push(rgba_image_to_frame(out));
+    }
+    Arc::new(RenderImage::new(frames))
+}
+
+fn rgba_image_to_frame(mut rgba: RgbaImage) -> Frame {
+    // GPUI RenderImage expects premultiplied BGRA frames.
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        let a = u16::from(pixel[3]);
+        let r = (u16::from(pixel[0]) * a / 255) as u8;
+        let g = (u16::from(pixel[1]) * a / 255) as u8;
+        let b = (u16::from(pixel[2]) * a / 255) as u8;
+        pixel[0] = b;
+        pixel[1] = g;
+        pixel[2] = r;
+    }
+    Frame::new(rgba)
+}
+
+/// Sample a thumbnail at 32x32 and clamp HSL lightness to [0.12, 0.22] so foreground text passes WCAG AA.
+pub fn extract_ambient_palette(img: &DynamicImage) -> AmbientPalette {
+    let small = img.thumbnail(32, 32);
+    let mut hue_bins = [0u32; 12];
+    let mut total_sat = 0.0f32;
+    let mut count = 0u32;
+
+    for (_, _, px) in small.pixels() {
+        let r = f32::from(px[0]) / 255.0;
+        let g = f32::from(px[1]) / 255.0;
+        let b = f32::from(px[2]) / 255.0;
+        let (h, s, l) = rgb_to_hsl(r, g, b);
+        if s > 0.12 && l > 0.08 && l < 0.92 {
+            let bin = ((h * 12.0).floor() as usize).min(11);
+            hue_bins[bin] += 1;
+            total_sat += s;
+            count += 1;
+        }
+    }
+
+    if count == 0 {
+        return AmbientPalette::default();
+    }
+
+    let (primary_bin, _) = hue_bins
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, c)| *c)
+        .unwrap_or((8, &0));
+
+    let secondary_bin = hue_bins
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| {
+            let dist = idx.abs_diff(primary_bin);
+            dist.min(12 - dist) >= 2
+        })
+        .max_by_key(|(_, c)| *c)
+        .map(|(idx, _)| idx)
+        .unwrap_or((primary_bin + 3) % 12);
+
+    let avg_sat = (total_sat / count as f32).clamp(0.35, 0.65);
+
+    AmbientPalette {
+        primary_hsl: [(primary_bin as f32 + 0.5) / 12.0, avg_sat, 0.18],
+        secondary_hsl: [
+            (secondary_bin as f32 + 0.5) / 12.0,
+            (avg_sat * 0.9).clamp(0.35, 0.65),
+            0.14,
+        ],
+    }
+}
+
+#[cfg(test)]
+pub fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
+    if s <= 0.0 {
+        return [l, l, l];
+    }
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    [
+        hue_to_rgb(p, q, h + 1.0 / 3.0),
+        hue_to_rgb(p, q, h),
+        hue_to_rgb(p, q, h - 1.0 / 3.0),
+    ]
+}
+
+#[cfg(test)]
+fn hue_to_rgb(p: f32, q: f32, mut t: f32) -> f32 {
+    if t < 0.0 {
+        t += 1.0;
+    }
+    if t > 1.0 {
+        t -= 1.0;
+    }
+    if t < 1.0 / 6.0 {
+        return p + (q - p) * 6.0 * t;
+    }
+    if t < 0.5 {
+        return q;
+    }
+    if t < 2.0 / 3.0 {
+        return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+    }
+    p
+}
+
+fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    if (max - min).abs() < f32::EPSILON {
+        return (0.0, 0.0, l);
+    }
+    let d = max - min;
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let h = if (max - r).abs() < f32::EPSILON {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if (max - g).abs() < f32::EPSILON {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    (h / 6.0, s, l)
+}
+
+pub fn app_data_dir() -> PathBuf {
+    ProjectDirs::from("app", "Echo", "Echo")
+        .map(|d| d.data_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from(".echo-data"))
+}
+
+pub fn app_cache_dir() -> PathBuf {
+    ProjectDirs::from("app", "Echo", "Echo")
+        .map(|d| d.cache_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from(".echo-cache"))
+}
+
+fn hash_str(value: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn prune_disk_cache(dir: &Path, max_bytes: u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            let size = meta.len();
+            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+            total = total.saturating_add(size);
+            files.push((entry.path(), size, modified));
+        }
+    }
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(_, _, time)| *time);
+    for (path, size, _) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if fs::remove_file(path).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::LyricsSource;
+    use crate::models::SyncKind;
+    use image::{Rgba, RgbaImage};
+
+    fn rel_luminance(rgb: [f32; 3]) -> f32 {
+        let lin = |c: f32| {
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+    }
+
+    fn contrast_ratio(fg: [f32; 3], bg: [f32; 3]) -> f32 {
+        let l1 = rel_luminance(fg);
+        let l2 = rel_luminance(bg);
+        let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn sqlite_crud_roundtrip() {
+        let store = LocalStore::open_in_memory().expect("in-memory sqlite");
+        let track = Track {
+            id: "vid123".to_string(),
+            title: "Test Song".to_string(),
+            artist: "Test Artist".to_string(),
+            album: Some("Test Album".to_string()),
+            year: Some("2025".to_string()),
+            duration_secs: 210,
+            thumbnail_url: None,
+        };
+        store.save_track(&track).expect("save track");
+        assert_eq!(store.list_saved_tracks().expect("list").len(), 1);
+        store.remove_saved_track("vid123").expect("remove track");
+        assert!(store.list_saved_tracks().expect("list").is_empty());
+
+        let album = AlbumItem {
+            id: "alb123".to_string(),
+            title: "Test Album".to_string(),
+            subtitle: "2025".to_string(),
+            thumbnail_url: None,
+            is_playlist: false,
+        };
+        store.save_album(&album).expect("save album");
+        assert_eq!(store.list_saved_albums().expect("list albums").len(), 1);
+
+        store.record_play(&track).expect("record play 1");
+        store.record_play(&track).expect("record play 2");
+        assert_eq!(store.top_played_tracks(5).expect("top played").len(), 1);
+
+        let lyrics = LyricsData {
+            source: LyricsSource::BetterLyricsUnison,
+            sync_kind: SyncKind::Line,
+            lines: Vec::new(),
+        };
+        store.put_cached_lyrics("vid123", &lyrics).expect("put lyrics");
+        assert_eq!(
+            store.get_cached_lyrics("vid123").expect("get lyrics"),
+            Some(lyrics)
+        );
+    }
+
+    #[test]
+    fn ambient_palette_guarantees_wcag_aa_contrast() {
+        let bright_samples = [
+            Rgba([255, 255, 255, 255]),
+            Rgba([255, 240, 0, 255]),
+            Rgba([0, 255, 210, 255]),
+            Rgba([10, 10, 10, 255]),
+        ];
+        let white = [1.0, 1.0, 1.0];
+        let muted = [194.0 / 255.0, 194.0 / 255.0, 194.0 / 255.0];
+
+        for color in bright_samples {
+            let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(32, 32, color));
+            let palette = extract_ambient_palette(&img);
+            for hsl in [palette.primary_hsl, palette.secondary_hsl] {
+                assert!(hsl[2] >= 0.12 && hsl[2] <= 0.22);
+                let rgb = hsl_to_rgb(hsl[0], hsl[1], hsl[2]);
+                assert!(contrast_ratio(white, rgb) >= 4.5);
+                assert!(contrast_ratio(muted, rgb) >= 4.5);
+            }
+        }
+    }
+}
