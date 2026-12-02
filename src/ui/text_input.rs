@@ -15,6 +15,7 @@ use crate::ui::theme::{self, s};
 type SubmitCallback = Rc<dyn Fn(&str, &mut Window, &mut Context<SearchInput>)>;
 type ChangeCallback = Rc<dyn Fn(&str, &mut Window, &mut Context<SearchInput>)>;
 type EscapeCallback = Rc<dyn Fn(&mut Window, &mut Context<SearchInput>)>;
+type ClickCallback = Rc<dyn Fn(&mut Window, &mut Context<SearchInput>)>;
 
 pub struct SearchInput {
     pub value: String,
@@ -24,6 +25,7 @@ pub struct SearchInput {
     pub on_change: Option<ChangeCallback>,
     pub on_submit: Option<SubmitCallback>,
     pub on_escape: Option<EscapeCallback>,
+    pub on_click: Option<ClickCallback>,
     cursor: usize,
     selection_anchor: Option<usize>,
     dragging: bool,
@@ -42,6 +44,7 @@ impl SearchInput {
             on_change: None,
             on_submit: None,
             on_escape: None,
+            on_click: None,
             cursor: 0,
             selection_anchor: None,
             dragging: false,
@@ -53,6 +56,14 @@ impl SearchInput {
 
     pub fn focus(&self, window: &mut Window) {
         self.focus_handle.focus(window);
+    }
+
+    pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.value = text.into();
+        self.cursor = self.value.len();
+        self.selection_anchor = None;
+        self.scroll_x.set(0.0);
+        cx.notify();
     }
 
     fn notify_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -333,6 +344,9 @@ impl Render for SearchInput {
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                     this.focus_handle.focus(window);
+                    if let Some(cb) = this.on_click.clone() {
+                        cb(window, cx);
+                    }
                     if event.click_count >= 2 && !this.value.is_empty() {
                         this.selection_anchor = Some(0);
                         this.cursor = this.value.len();
@@ -390,16 +404,36 @@ impl Render for SearchInput {
             .flex_row()
             .items_center()
             .justify_between()
-            .w(s(320.0, scale))
+            .w_full()
             .h(s(38.0, scale))
             .px(s(16.0, scale))
             .rounded(s(19.0, scale))
-            .bg(theme::glass_surface_hover())
+            .bg({
+                let focus_t = crate::ui::motion::transition_delayed(
+                    "search-input-focus",
+                    is_focused,
+                    40.0,
+                    200.0,
+                );
+                crate::ui::motion::lerp_rgba(
+                    theme::glass_surface_hover(),
+                    theme::active_pill(),
+                    focus_t * 0.35,
+                )
+            })
             .border_1()
-            .border_color(if is_focused {
-                theme::focus_ring()
-            } else {
-                theme::glass_border()
+            .border_color({
+                let focus_t = crate::ui::motion::transition_delayed(
+                    "search-input-focus",
+                    is_focused,
+                    40.0,
+                    200.0,
+                );
+                crate::ui::motion::lerp_rgba(
+                    theme::glass_border(),
+                    theme::focus_ring(),
+                    focus_t,
+                )
             })
             .cursor_text()
             .child(
@@ -496,34 +530,34 @@ impl Render for SearchInput {
                     ),
             )
             .when(!is_empty, |el| {
-                el.child(
-                    div()
-                        .id("search-clear-btn")
-                        .px(s(8.0, scale))
-                        .py(s(2.0, scale))
-                        .rounded(s(10.0, scale))
-                        .text_size(s(12.0, scale))
-                        .text_color(theme::text_secondary())
-                        .hover(|s_el| {
-                            s_el.bg(theme::active_pill())
-                                .text_color(theme::text_primary())
-                        })
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.value.clear();
-                            this.cursor = 0;
-                            this.selection_anchor = None;
-                            this.scroll_x.set(0.0);
-                            this.notify_change(window, cx);
-                            this.focus_handle.focus(window);
-                            cx.notify();
-                        }))
-                        .child("Clear"),
-                )
+                let btn = div()
+                    .id("search-clear-btn")
+                    .px(s(8.0, scale))
+                    .py(s(2.0, scale))
+                    .rounded(s(10.0, scale))
+                    .text_size(s(12.0, scale))
+                    .text_color(theme::text_secondary())
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.value.clear();
+                        this.cursor = 0;
+                        this.selection_anchor = None;
+                        this.scroll_x.set(0.0);
+                        this.notify_change(window, cx);
+                        this.focus_handle.focus(window);
+                        cx.notify();
+                    }))
+                    .child("Clear");
+                el.child(theme::apply_smooth_hover(
+                    btn,
+                    "search-clear-btn",
+                    theme::transparent(),
+                    theme::active_pill(),
+                ))
             })
     }
 }

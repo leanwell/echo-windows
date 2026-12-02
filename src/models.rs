@@ -5,7 +5,11 @@ pub struct Track {
     pub id: String,
     pub title: String,
     pub artist: String,
+    #[serde(default)]
+    pub artist_id: Option<String>,
     pub album: Option<String>,
+    #[serde(default)]
+    pub album_id: Option<String>,
     pub year: Option<String>,
     pub duration_secs: u32,
     pub thumbnail_url: Option<String>,
@@ -228,6 +232,7 @@ pub enum SettingsTab {
     Audio,
     Lyrics,
     Display,
+    About,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -262,7 +267,7 @@ impl Default for ShaderSettings {
             warp_intensity: 0.70,
             blur_passes: 8,
             saturation: 1.50,
-            dithering: 0.008,
+            dithering: 0.0,
             dim_bright_artwork: false,
             dim_strength: 0.30,
             animation_speed: 1.00,
@@ -274,12 +279,57 @@ impl Default for ShaderSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MotionSettings {
+    /// UI transition fluidness from 0.0 (instant/off) to 1.5 (ultra silky).
+    /// Presets: Off (0.0), Snappy (0.50), Balanced (0.80), Fluid (1.00), Silky (1.40).
+    pub fluidness: f32,
+    /// Enable spring-like sleek curves and tactile press feedback across controls.
+    pub sleek_curves: bool,
+}
+
+impl Default for MotionSettings {
+    fn default() -> Self {
+        Self {
+            fluidness: 1.0,
+            sleek_curves: true,
+        }
+    }
+}
+
+impl MotionSettings {
+    pub const PRESETS: &'static [(&'static str, f32)] = &[
+        ("Off", 0.0),
+        ("Snappy", 0.50),
+        ("Balanced", 0.80),
+        ("Fluid", 1.00),
+        ("Silky", 1.40),
+    ];
+
+    pub fn preset_label(self) -> &'static str {
+        let f = self.fluidness;
+        if f <= 0.05 {
+            "Off"
+        } else if f < 0.65 {
+            "Snappy"
+        } else if f < 0.90 {
+            "Balanced"
+        } else if f < 1.20 {
+            "Fluid"
+        } else {
+            "Silky"
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EchoPreferencesExport {
     pub ui_scale: f32,
     pub lyrics_settings: LyricsSettings,
     pub shader_settings: ShaderSettings,
+    pub motion_settings: MotionSettings,
     pub crossfade_enabled: bool,
     pub crossfade_intensity: f32,
 }
@@ -290,6 +340,7 @@ impl Default for EchoPreferencesExport {
             ui_scale: 0.78,
             lyrics_settings: LyricsSettings::default(),
             shader_settings: ShaderSettings::default(),
+            motion_settings: MotionSettings::default(),
             crossfade_enabled: false,
             crossfade_intensity: 0.50,
         }

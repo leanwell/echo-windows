@@ -1,16 +1,16 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, Bounds, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ObjectFit, ParentElement, Pixels, Point, RenderImage, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage as _, canvas, div,
-    ease_out_quint, img, linear_color_stop, linear_gradient, point, px, relative, rgba, svg,
+    AnyElement, App, Bounds, FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit,
+    ParentElement, Pixels, Point, RenderImage, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage as _, canvas, div, img, linear_color_stop,
+    linear_gradient, point, px, relative, rgba, svg,
 };
 
+use crate::ui::motion;
 use crate::ui::theme::{self, s, sf};
 
 pub type CardAction = Box<dyn Fn(&mut App) + 'static>;
@@ -111,10 +111,23 @@ pub fn render_grid_section(
     status: SectionStatus<'_>,
     scale: f32,
 ) -> AnyElement {
-    let avail_w = (f32::from(viewport_width) - 2.0 * sf(33.0, scale) - 18.0).max(320.0);
-    let gap = sf(22.0, scale);
+    let vp_w_f = f32::from(viewport_width);
+    let side_pad = if vp_w_f < 700.0 {
+        16.0
+    } else {
+        sf(33.0, scale)
+    };
+    let avail_w = (vp_w_f - 2.0 * side_pad - 18.0).max(200.0);
+    let gap = if vp_w_f < 700.0 {
+        sf(14.0, scale)
+    } else {
+        sf(22.0, scale)
+    };
     let target_w = sf(220.0, scale);
-    let cols = ((avail_w + gap) / (target_w + gap)).floor().clamp(2.0, 7.0) as usize;
+    let min_cols = if avail_w < 340.0 { 1.0 } else { 2.0 };
+    let cols = ((avail_w + gap) / (target_w + gap))
+        .floor()
+        .clamp(min_cols, 7.0) as usize;
     let card_w = (avail_w - gap * ((cols - 1) as f32)) / (cols as f32);
     let card_size = px(card_w);
 
@@ -188,21 +201,26 @@ pub fn render_grid_section(
                     .text_color(theme::text_primary())
                     .child(message.to_string()),
             )
-            .child(
-                div()
-                    .id(SharedString::from(format!("{section_id}-grid-retry")))
+            .child({
+                let retry_id = format!("{section_id}-grid-retry");
+                let btn = div()
+                    .id(SharedString::from(retry_id.clone()))
                     .px(s(18.0, scale))
                     .py(s(8.0, scale))
                     .rounded(s(18.0, scale))
-                    .bg(theme::active_pill())
-                    .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
                     .cursor_pointer()
                     .text_size(s(14.0, scale))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text_primary())
                     .on_click(move |_, _, cx| on_retry(cx))
-                    .child("Retry"),
-            )
+                    .child("Retry");
+                theme::apply_smooth_hover(
+                    btn,
+                    retry_id,
+                    theme::active_pill(),
+                    theme::glass_surface_hover(),
+                )
+            })
             .into_any_element(),
         SectionStatus::Ready(cards) => {
             if cards.is_empty() {
@@ -395,21 +413,26 @@ pub fn render_carousel_section(
                     .text_color(theme::text_primary())
                     .child(message.to_string()),
             )
-            .child(
-                div()
-                    .id(SharedString::from(format!("{section_id}-retry")))
+            .child({
+                let retry_id = format!("{section_id}-retry");
+                let btn = div()
+                    .id(SharedString::from(retry_id.clone()))
                     .px(s(18.0, scale))
                     .py(s(8.0, scale))
                     .rounded(s(18.0, scale))
-                    .bg(theme::active_pill())
-                    .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
                     .cursor_pointer()
                     .text_size(s(14.0, scale))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text_primary())
                     .on_click(move |_, _, cx| on_retry(cx))
-                    .child("Retry"),
-            )
+                    .child("Retry");
+                theme::apply_smooth_hover(
+                    btn,
+                    retry_id,
+                    theme::active_pill(),
+                    theme::glass_surface_hover(),
+                )
+            })
             .into_any_element(),
         SectionStatus::Ready(cards) => {
             if cards.is_empty() {
@@ -602,7 +625,9 @@ fn chevron_button(
     enabled: bool,
     scale: f32,
 ) -> impl IntoElement {
-    div()
+    let id_str = id.to_string();
+    let scroll_key = format!("carousel-scroll-{id_str}");
+    let btn = div()
         .id(id)
         .size(s(38.0, scale))
         .rounded(s(19.0, scale))
@@ -610,26 +635,26 @@ fn chevron_button(
         .items_center()
         .justify_center()
         .when(enabled, |el| {
-            el.hover(|s_el| s_el.bg(theme::glass_surface_hover()))
-                .cursor_pointer()
-                .on_click(move |_, window, _| {
-                    let current = scroll_handle.offset();
-                    let max_w = f32::from(scroll_handle.max_offset().width).max(0.0);
-                    let next_x = (f32::from(current.x) + delta_x).clamp(-max_w, 0.0);
-                    scroll_handle.set_offset(point(px(next_x), current.y));
-                    window.refresh();
-                })
-        })
-        .child(
-            svg()
-                .path(icon_path)
-                .size(s(32.0, scale))
-                .text_color(if enabled {
-                    theme::text_primary()
-                } else {
-                    theme::icon_disabled()
-                }),
-        )
+            let btn_with_click = el.cursor_pointer().on_click(move |_, window, _| {
+                motion::smooth_scroll_x(&scroll_key, scroll_handle.clone(), delta_x, window);
+            });
+            theme::apply_smooth_hover(
+                btn_with_click,
+                id_str,
+                theme::transparent(),
+                theme::glass_surface_hover(),
+            )
+        });
+    btn.child(
+        svg()
+            .path(icon_path)
+            .size(s(32.0, scale))
+            .text_color(if enabled {
+                theme::text_primary()
+            } else {
+                theme::icon_disabled()
+            }),
+    )
 }
 
 fn render_card(
@@ -655,60 +680,33 @@ fn render_card_with_size(
     section_id: &str,
     idx: usize,
     card: CarouselCardData,
-    hover_state: &CardHoverState,
-    on_hover_card: &HoverCardFn,
+    _hover_state: &CardHoverState,
+    _on_hover_card: &HoverCardFn,
     card_size: Pixels,
     scale: f32,
 ) -> impl IntoElement {
     let on_open = card.on_open;
     let on_toggle_save = card.on_toggle_save;
-    let on_more = card.on_more;
+    let on_more: Option<Rc<dyn Fn(Point<Pixels>, &mut App) + 'static>> = card.on_more.map(Rc::from);
     let is_saved = card.is_saved.unwrap_or(false);
     let card_key = format!("{section_id}-card-{idx}-{}", card.id);
     let card_id = SharedString::from(card_key.clone());
     let card_radius = s(8.0, scale);
 
-    let is_hovered = hover_state.active_id.as_deref() == Some(card_key.as_str());
-    let was_hovered = hover_state.prev_id.as_deref() == Some(card_key.as_str());
-    let hover_gen = hover_state.generation;
-
-    let hover_gradient: Option<AnyElement> = if is_hovered {
-        Some(
-            div()
-                .id(SharedString::from(format!("{card_key}-hover-in-{hover_gen}")))
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .h(relative(0.60))
-                .bg(theme::card_hover_black())
-                .with_animation(
-                    SharedString::from(format!("card-in-{card_key}-{hover_gen}")),
-                    Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
-                    |el, delta| el.opacity(delta),
-                )
-                .into_any_element(),
-        )
-    } else if was_hovered {
-        Some(
-            div()
-                .id(SharedString::from(format!("{card_key}-hover-out-{hover_gen}")))
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .h(relative(0.60))
-                .bg(theme::card_hover_black())
-                .with_animation(
-                    SharedString::from(format!("card-out-{card_key}-{hover_gen}")),
-                    Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
-                    |el, delta| el.opacity(1.0 - delta),
-                )
-                .into_any_element(),
-        )
+    let hover_t = motion::hover_progress(&card_key);
+    let press_t = motion::press_progress(&card_key);
+    let sleek = motion::current_settings().sleek_curves;
+    let lift_y = if sleek {
+        (-3.0 * hover_t + 1.5 * press_t) * scale
     } else {
-        None
+        0.0
     };
+    let border_c = motion::lerp_rgba(theme::glass_border(), theme::focus_ring(), hover_t);
+
+    let key_hov = card_key.clone();
+    let key_down = card_key.clone();
+    let key_up = card_key.clone();
+    let key_up_out = card_key;
 
     div()
         .id(card_id)
@@ -717,20 +715,31 @@ fn render_card_with_size(
         .rounded(card_radius)
         .bg(theme::glass_surface())
         .border_1()
-        .border_color(if is_hovered {
-            theme::focus_ring()
-        } else {
-            theme::glass_border()
-        })
+        .border_color(border_c)
         .overflow_hidden()
         .relative()
+        .top(px(lift_y))
         .cursor_pointer()
-        .on_hover({
-            let key = card_key;
-            let cb = on_hover_card.clone();
-            move |hovered, _, cx| {
-                cb(if *hovered { Some(key.clone()) } else { None }, cx);
+        .on_hover(move |hovered, window, _| {
+            motion::set_hovered(&key_hov, *hovered, window);
+            if !*hovered {
+                motion::set_pressed(&key_hov, false, window);
             }
+        })
+        .on_mouse_down(MouseButton::Left, move |_, window, _| {
+            motion::set_pressed(&key_down, true, window);
+        })
+        .on_mouse_up(MouseButton::Left, move |_, window, _| {
+            motion::set_pressed(&key_up, false, window);
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, window, _| {
+            motion::set_pressed(&key_up_out, false, window);
+        })
+        .when_some(on_more.clone(), |el, more_cb| {
+            el.on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                cx.stop_propagation();
+                more_cb(event.position, cx);
+            })
         })
         .on_click(move |_, _, cx| on_open(cx))
         .when_some(card.image, |el, render_img| {
@@ -754,7 +763,26 @@ fn render_card_with_size(
                     linear_color_stop(rgba(0x0E0B1800), 1.0),
                 )),
         )
-        .when_some(hover_gradient, |el, grad| el.child(grad))
+        .when(hover_t > 0.004, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(relative(0.60))
+                    .bg(theme::card_hover_black())
+                    .opacity(hover_t),
+            )
+        })
+        .when(sleek && press_t > 0.005, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(motion::scale_alpha(rgba(0xFFFFFF1E), press_t)),
+            )
+        })
         .child(
             div()
                 .absolute()
@@ -803,76 +831,80 @@ fn render_card_with_size(
                             .items_center()
                             .gap(s(4.0, scale))
                             .when_some(on_toggle_save, |actions, save_cb| {
-                                actions.child(
-                                    div()
-                                        .id(SharedString::from(format!("{section_id}-save-{idx}")))
-                                        .size(s(28.0, scale))
-                                        .rounded(s(14.0, scale))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .bg(if is_saved {
-                                            theme::active_pill()
-                                        } else {
-                                            rgba(0x00000033)
-                                        })
-                                        .hover(|s_el| s_el.bg(theme::active_pill()))
-                                        .cursor_pointer()
-                                        .tooltip(move |_, cx| {
-                                            theme::TooltipPill::build(
-                                                if is_saved { "Saved" } else { "Save" },
-                                                scale,
-                                                cx,
-                                            )
-                                        })
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            save_cb(cx);
-                                        })
-                                        .child(
-                                            svg()
-                                                .path(if is_saved {
-                                                    "icons/save-filled.svg"
-                                                } else {
-                                                    "icons/save.svg"
-                                                })
-                                                .size(s(16.0, scale))
-                                                .text_color(theme::text_primary()),
-                                        ),
-                                )
+                                let save_id = format!("{section_id}-save-{idx}");
+                                let btn = div()
+                                    .id(SharedString::from(save_id.clone()))
+                                    .size(s(28.0, scale))
+                                    .rounded(s(14.0, scale))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .tooltip(move |_, cx| {
+                                        theme::TooltipPill::build(
+                                            if is_saved { "Saved" } else { "Save" },
+                                            scale,
+                                            cx,
+                                        )
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        save_cb(cx);
+                                    })
+                                    .child(
+                                        svg()
+                                            .path(if is_saved {
+                                                "icons/save-filled.svg"
+                                            } else {
+                                                "icons/save.svg"
+                                            })
+                                            .size(s(16.0, scale))
+                                            .text_color(theme::text_primary()),
+                                    );
+                                actions.child(theme::apply_smooth_button_bg(
+                                    btn,
+                                    save_id,
+                                    is_saved,
+                                    rgba(0x00000033),
+                                    theme::active_pill(),
+                                    theme::active_pill(),
+                                ))
                             })
                             .when_some(on_more, |actions, more_cb| {
-                                actions.child(
-                                    div()
-                                        .id(SharedString::from(format!("{section_id}-more-{idx}")))
-                                        .size(s(28.0, scale))
-                                        .rounded(s(14.0, scale))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .bg(rgba(0x00000033))
-                                        .hover(|s_el| s_el.bg(theme::active_pill()))
-                                        .cursor_pointer()
-                                        .tooltip(move |_, cx| {
-                                            theme::TooltipPill::build("More options", scale, cx)
-                                        })
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(move |event, _, cx| {
-                                            cx.stop_propagation();
-                                            more_cb(event.position(), cx);
-                                        })
-                                        .child(
-                                            svg()
-                                                .path("icons/more.svg")
-                                                .size(s(16.0, scale))
-                                                .text_color(theme::text_primary()),
-                                        ),
-                                )
+                                let more_id = format!("{section_id}-more-{idx}");
+                                let btn = div()
+                                    .id(SharedString::from(more_id.clone()))
+                                    .size(s(28.0, scale))
+                                    .rounded(s(14.0, scale))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .tooltip(move |_, cx| {
+                                        theme::TooltipPill::build("More options", scale, cx)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(move |event, _, cx| {
+                                        cx.stop_propagation();
+                                        more_cb(event.position(), cx);
+                                    })
+                                    .child(
+                                        svg()
+                                            .path("icons/more.svg")
+                                            .size(s(16.0, scale))
+                                            .text_color(theme::text_primary()),
+                                    );
+                                actions.child(theme::apply_smooth_hover(
+                                    btn,
+                                    more_id,
+                                    rgba(0x00000033),
+                                    theme::active_pill(),
+                                ))
                             }),
                     )
                 }),

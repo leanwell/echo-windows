@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, Bounds, ContentMask, Entity, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Pixels, Rgba,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, TextRun,
-    Window, canvas, div, ease_out_quint, font, hsla, img, point, px, relative, rgba, size, svg,
+    AnyElement, App, Bounds, ContentMask, Entity, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ObjectFit, ParentElement, Pixels, Rgba, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage as _, TextRun, Window, canvas, div, font,
+    hsla, img, point, px, relative, rgba, size, svg,
 };
 
 use crate::models::{
@@ -17,17 +17,22 @@ use crate::models::{
 };
 use crate::state::EchoState;
 use crate::ui::carousel::{ContextMenuItem, ContextMenuRequest, OpenContextMenuFn};
+use crate::ui::motion::{self, MotionProfile};
 use crate::ui::theme::{self, s, sf, so};
 
 pub struct ExpandedScrollHandles {
     pub up_next: ScrollHandle,
     pub lyrics: ScrollHandle,
+    pub mobile_scroll: ScrollHandle,
+    pub mobile_lyrics_open: Rc<Cell<bool>>,
     pub last_auto_scrolled_line: Option<usize>,
     pub up_next_list_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub up_next_bar_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub up_next_bar_dragging: Rc<Cell<bool>>,
+    pub up_next_hovered: Rc<Cell<bool>>,
     pub lyrics_bar_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub lyrics_bar_dragging: Rc<Cell<bool>>,
+    pub lyrics_hovered: Rc<Cell<bool>>,
     pub lyrics_manual_scroll: Rc<Cell<bool>>,
     pub lyrics_track_id: Option<String>,
     pub lyrics_viewport_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -37,6 +42,12 @@ pub struct ExpandedScrollHandles {
     pub drag_start_y: Rc<Cell<f32>>,
     pub drag_active: Rc<Cell<bool>>,
     pub cover_hovered: Rc<Cell<bool>>,
+    pub lyrics_btn_hovered: Rc<Cell<bool>>,
+    pub fs_btn_hovered: Rc<Cell<bool>>,
+    pub mobile_back_hovered: Rc<Cell<bool>>,
+    pub back_to_top_hovered: Rc<Cell<bool>>,
+    pub resume_btn_hovered: Rc<Cell<bool>>,
+    pub fs_tabs_hovered: Rc<Cell<bool>>,
     pub fs_seeker_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub fs_seeker_hovered: Rc<Cell<bool>>,
     pub fs_seeker_hover_frac: Rc<Cell<Option<f32>>>,
@@ -52,12 +63,16 @@ impl ExpandedScrollHandles {
         Self {
             up_next: ScrollHandle::new(),
             lyrics: ScrollHandle::new(),
+            mobile_scroll: ScrollHandle::new(),
+            mobile_lyrics_open: Rc::new(Cell::new(false)),
             last_auto_scrolled_line: None,
             up_next_list_bounds: Rc::new(Cell::new(None)),
             up_next_bar_bounds: Rc::new(Cell::new(None)),
             up_next_bar_dragging: Rc::new(Cell::new(false)),
+            up_next_hovered: Rc::new(Cell::new(false)),
             lyrics_bar_bounds: Rc::new(Cell::new(None)),
             lyrics_bar_dragging: Rc::new(Cell::new(false)),
+            lyrics_hovered: Rc::new(Cell::new(false)),
             lyrics_manual_scroll: Rc::new(Cell::new(false)),
             lyrics_track_id: None,
             lyrics_viewport_bounds: Rc::new(Cell::new(None)),
@@ -67,6 +82,12 @@ impl ExpandedScrollHandles {
             drag_start_y: Rc::new(Cell::new(0.0)),
             drag_active: Rc::new(Cell::new(false)),
             cover_hovered: Rc::new(Cell::new(false)),
+            lyrics_btn_hovered: Rc::new(Cell::new(false)),
+            fs_btn_hovered: Rc::new(Cell::new(false)),
+            mobile_back_hovered: Rc::new(Cell::new(false)),
+            back_to_top_hovered: Rc::new(Cell::new(false)),
+            resume_btn_hovered: Rc::new(Cell::new(false)),
+            fs_tabs_hovered: Rc::new(Cell::new(false)),
             fs_seeker_bounds: Rc::new(Cell::new(None)),
             fs_seeker_hovered: Rc::new(Cell::new(false)),
             fs_seeker_hover_frac: Rc::new(Cell::new(None)),
@@ -105,6 +126,7 @@ fn render_v_scrollbar(
     bar_bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
     bar_dragging_cell: Rc<Cell<bool>>,
     on_manual_interact: Option<Rc<Cell<bool>>>,
+    visible: bool,
     scale: f32,
 ) -> Option<AnyElement> {
     let max_y = f32::from(handle.max_offset().height).max(0.0);
@@ -123,6 +145,7 @@ fn render_v_scrollbar(
             .flex()
             .justify_center()
             .relative()
+            .when(!visible, |el| el.opacity(0.0))
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, {
                 let bounds_cell = bar_bounds_cell.clone();
@@ -206,7 +229,6 @@ pub fn render_expanded(
     state_entity: &Entity<EchoState>,
     tab: ExpandedTab,
     prev_tab: ExpandedTab,
-    tab_anim_gen: u64,
     handles: &mut ExpandedScrollHandles,
     on_open_menu: OpenContextMenuFn,
     on_notify: Rc<dyn Fn(&mut App) + 'static>,
@@ -253,6 +275,372 @@ pub fn render_expanded(
         )
     };
 
+    let viewport = window.viewport_size();
+    let vp_w = f32::from(viewport.width).max(360.0);
+    let vp_h = f32::from(viewport.height).max(400.0);
+    let is_mobile = vp_w < 900.0;
+
+    if is_mobile && handles.mobile_lyrics_open.get() {
+        let mobile_col_w = (vp_w - 28.0).clamp(240.0, sf(620.0, scale));
+        let back_flag = handles.mobile_lyrics_open.clone();
+        let back_hovered = handles.mobile_back_hovered.get();
+        let back_hover_cell = handles.mobile_back_hovered.clone();
+        let back_hover_reset = handles.mobile_back_hovered.clone();
+        let notify_back_hover = on_notify.clone();
+        let notify_back = on_notify.clone();
+        let lyrics_view = render_lyrics(
+            state_entity,
+            handles,
+            pos_ms,
+            dur_ms,
+            on_notify,
+            scale,
+            window,
+            cx,
+        );
+
+        return div()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .px(s(14.0, scale))
+            .py(s(16.0, scale))
+            .flex()
+            .flex_col()
+            .items_center()
+            .overflow_hidden()
+            .child(
+                div()
+                    .w(px(mobile_col_w))
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .overflow_hidden()
+                    .child(lyrics_view)
+                    .child(
+                        div()
+                            .id("mobile-lyrics-back-zone")
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(s(76.0, scale))
+                            .h(s(76.0, scale))
+                            .p(s(8.0, scale))
+                            .flex()
+                            .items_start()
+                            .justify_start()
+                            .on_hover(move |hovered, _, cx| {
+                                if back_hover_cell.replace(*hovered) != *hovered {
+                                    notify_back_hover(cx);
+                                }
+                            })
+                            .child({
+                                let back_op = motion::spring(
+                                    "expanded-mobile-lyrics-back-op",
+                                    if back_hovered { 1.0 } else { 0.0 },
+                                    MotionProfile::Hover,
+                                )
+                                .clamp(0.0, 1.0);
+                                let btn = div()
+                                    .id("expanded-mobile-lyrics-back")
+                                    .size(s(36.0, scale))
+                                    .rounded(s(18.0, scale))
+                                    .border_1()
+                                    .border_color(theme::glass_rim_border())
+                                    .opacity(back_op)
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(move |_, cx| theme::TooltipPill::build("Back", scale, cx))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        back_hover_reset.set(false);
+                                        back_flag.set(false);
+                                        notify_back(cx);
+                                    })
+                                    .child(
+                                        svg()
+                                            .path("icons/chevron-left.svg")
+                                            .size(s(20.0, scale))
+                                            .text_color(theme::text_primary()),
+                                    );
+                                theme::apply_smooth_hover(
+                                    btn,
+                                    "expanded-mobile-lyrics-back",
+                                    rgba(0x141022CC),
+                                    theme::active_pill(),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element();
+    }
+
+    let base_cover_px = sf(540.0, scale);
+    let cover_px = if is_mobile {
+        let max_w = (vp_w - 48.0).clamp(180.0, sf(540.0, scale));
+        let max_h = (vp_h - if is_fullscreen { sf(220.0, scale) } else { sf(240.0, scale) })
+            .clamp(180.0, sf(540.0, scale));
+        base_cover_px.min(max_w).min(max_h)
+    } else {
+        let max_col_w = ((vp_w - sf(96.0, scale)) * 0.5 - sf(48.0, scale)).max(220.0);
+        let max_col_h = (vp_h - if is_fullscreen { sf(210.0, scale) } else { sf(230.0, scale) })
+            .max(220.0);
+        base_cover_px.min(max_col_w).min(max_col_h)
+    };
+    let cover_size = px(cover_px);
+
+    let cover_hovered = handles.cover_hovered.get();
+    let cover_hover_cell = handles.cover_hovered.clone();
+    let notify_hover = on_notify.clone();
+    let mobile_lyrics_cell = handles.mobile_lyrics_open.clone();
+    let notify_lyrics_btn = on_notify.clone();
+    let lyrics_btn_hovered = handles.lyrics_btn_hovered.get();
+    let lyrics_btn_hover_cell = handles.lyrics_btn_hovered.clone();
+    let lyrics_btn_hover_reset = handles.lyrics_btn_hovered.clone();
+    let notify_lyrics_btn_hover = on_notify.clone();
+    let fs_btn_hovered = handles.fs_btn_hovered.get();
+    let fs_btn_hover_cell = handles.fs_btn_hovered.clone();
+    let fs_btn_hover_reset = handles.fs_btn_hovered.clone();
+    let notify_fs_btn = on_notify.clone();
+
+    let cover_card = div()
+        .id("current-albumcover-playing")
+        .flex_none()
+        .relative()
+        .size(cover_size)
+        .rounded(s(16.0, scale))
+        .bg(theme::glass_surface())
+        .border_1()
+        .border_color(theme::glass_rim_border())
+        .shadow(vec![theme::glass_shadow(scale)])
+        .overflow_hidden()
+        .on_hover(move |hovered, _, cx| {
+            if !*hovered {
+                fs_btn_hover_reset.set(false);
+                lyrics_btn_hover_reset.set(false);
+            }
+            if cover_hover_cell.replace(*hovered) != *hovered {
+                notify_hover(cx);
+            }
+        })
+        .when_some(cover_image, |el, render_img| {
+            el.child(
+                img(render_img)
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .rounded(s(16.0, scale)),
+            )
+        })
+        .when(is_mobile && cover_hovered && current.is_some(), |el| {
+            let st_lyr = state_entity.clone();
+            let lyr_flag = mobile_lyrics_cell.clone();
+            let n_lyr = notify_lyrics_btn.clone();
+            el.child(
+                div()
+                    .id("expanded-mobile-lyrics-toggle")
+                    .absolute()
+                    .top(s(14.0, scale))
+                    .right(s(14.0, scale))
+                    .size(s(40.0, scale))
+                    .rounded(s(20.0, scale))
+                    .bg(if lyrics_btn_hovered {
+                        rgba(0x141022CC)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .when(lyrics_btn_hovered, |b| {
+                        b.border_1().border_color(theme::glass_rim_border())
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .tooltip(move |_, cx| theme::TooltipPill::build("Lyrics", scale, cx))
+                    .on_hover(move |hovered, _, cx| {
+                        if lyrics_btn_hover_cell.replace(*hovered) != *hovered {
+                            notify_lyrics_btn_hover(cx);
+                        }
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        lyr_flag.set(true);
+                        st_lyr.update(cx, |s, cx| s.open_expanded_tab(ExpandedTab::Lyrics, cx));
+                        n_lyr(cx);
+                    })
+                    .child(
+                        svg()
+                            .path("icons/lyrics.svg")
+                            .size(s(18.0, scale))
+                            .text_color(theme::text_primary()),
+                    ),
+            )
+        })
+        .when(cover_hovered && current.is_some(), |el| {
+            let st_fs = state_entity.clone();
+            let tip = if is_fullscreen {
+                "Exit fullscreen"
+            } else {
+                "Fullscreen"
+            };
+            let icon_path = if is_fullscreen {
+                "icons/fullscreen-exit.svg"
+            } else {
+                "icons/fullscreen.svg"
+            };
+            el.child(
+                div()
+                    .id("expanded-fullscreen-toggle")
+                    .absolute()
+                    .bottom(s(14.0, scale))
+                    .right(s(14.0, scale))
+                    .size(s(40.0, scale))
+                    .rounded(s(20.0, scale))
+                    .bg(if fs_btn_hovered {
+                        rgba(0x141022CC)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .when(fs_btn_hovered, |b| {
+                        b.border_1().border_color(theme::glass_rim_border())
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .tooltip(move |_, cx| theme::TooltipPill::build(tip, scale, cx))
+                    .on_hover(move |hovered, _, cx| {
+                        if fs_btn_hover_cell.replace(*hovered) != *hovered {
+                            notify_fs_btn(cx);
+                        }
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_fs.update(cx, |s, cx| s.toggle_expanded_fullscreen(cx));
+                    })
+                    .child(
+                        svg()
+                            .path(icon_path)
+                            .size(s(18.0, scale))
+                            .text_color(theme::text_primary()),
+                    ),
+            )
+        });
+
+    if is_mobile {
+        let mobile_col_w = (vp_w - 32.0).clamp(240.0, sf(540.0, scale));
+        let mobile_scrolled = (-f32::from(handles.mobile_scroll.offset().y)) > 120.0;
+        let mobile_hover_cell = handles.up_next_hovered.clone();
+        let top_btn_hover_cell = handles.back_to_top_hovered.clone();
+        let top_btn_visible = handles.up_next_hovered.get() || handles.back_to_top_hovered.get();
+        let notify_mobile_hover = on_notify.clone();
+        let notify_top_hover = on_notify.clone();
+        let scroll_for_top = handles.mobile_scroll.clone();
+        let notify_top_click = on_notify.clone();
+        let up_next_inline = render_up_next(
+            state_entity,
+            handles,
+            on_open_menu,
+            on_notify.clone(),
+            scale,
+            true,
+            cx,
+        );
+
+        return div()
+            .id("expanded-mobile-wrapper")
+            .flex_1()
+            .w_full()
+            .h_full()
+            .relative()
+            .on_hover(move |hovered, _, cx| {
+                if mobile_hover_cell.replace(*hovered) != *hovered {
+                    notify_mobile_hover(cx);
+                }
+            })
+            .child(
+                div()
+                    .id("expanded-mobile-scroll")
+                    .track_scroll(&handles.mobile_scroll)
+                    .size_full()
+                    .overflow_y_scroll()
+                    .on_scroll_wheel(|_, window, _| {
+                        window.refresh();
+                    })
+                    .px(s(16.0, scale))
+                    .py(s(20.0, scale))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(mobile_col_w))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(s(18.0, scale))
+                            .child(cover_card)
+                            .when(is_fullscreen, |col| {
+                                col.when_some(current.as_ref(), |col, track| {
+                                    col.child(render_fullscreen_controls(
+                                        state_entity,
+                                        track,
+                                        pos_ms,
+                                        dur_ms,
+                                        is_playing,
+                                        is_buffering,
+                                        shuffle,
+                                        repeat_mode,
+                                        muted,
+                                        is_saved,
+                                        handles,
+                                        on_notify,
+                                        cover_size,
+                                        scale,
+                                    ))
+                                })
+                            })
+                            .child(
+                                div()
+                                    .w_full()
+                                    .pt(s(6.0, scale))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(s(12.0, scale))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .pb(s(8.0, scale))
+                                            .border_b_1()
+                                            .border_color(theme::glass_border())
+                                            .text_size(s(18.0, scale))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::text_primary())
+                                            .child("UP NEXT"),
+                                    )
+                                    .child(up_next_inline),
+                            ),
+                    ),
+            )
+            .when(mobile_scrolled, |wrapper| {
+                wrapper.child(render_back_to_top_button(
+                    "mobile-upnext-back-to-top",
+                    "mobile-upnext-top-op",
+                    top_btn_visible,
+                    s(18.0, scale),
+                    scale,
+                    top_btn_hover_cell,
+                    notify_top_hover,
+                    notify_top_click,
+                    scroll_for_top,
+                ))
+            })
+            .into_any_element();
+    }
+
     let right_body: AnyElement = match tab {
         ExpandedTab::UpNext => render_up_next(
             state_entity,
@@ -260,6 +648,7 @@ pub fn render_expanded(
             on_open_menu,
             on_notify.clone(),
             scale,
+            false,
             cx,
         ),
         ExpandedTab::Lyrics => render_lyrics(
@@ -290,104 +679,26 @@ pub fn render_expanded(
         -1.0f32
     };
 
+    let tab_body_t = motion::spring("expanded-tab-enter", 1.0, MotionProfile::Route).clamp(0.0, 1.0);
+    let underline_frac = motion::spring("expanded-tab-underline", target_frac, MotionProfile::Pill);
+
     let animated_body = div()
-        .id(SharedString::from(format!("expanded-tab-body-{tab_anim_gen}")))
+        .id("expanded-tab-body")
         .relative()
         .size_full()
-        .child(right_body)
-        .with_animation(
-            SharedString::from(format!("expanded-tab-slide-{tab_anim_gen}")),
-            Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
-            move |anim_el, delta| {
-                let offset_px = if tab_anim_gen == 0 {
-                    0.0
-                } else {
-                    slide_dir * 22.0 * (1.0 - delta)
-                };
-                let alpha = if tab_anim_gen == 0 {
-                    1.0
-                } else {
-                    0.25 + 0.75 * delta
-                };
-                anim_el.left(px(offset_px)).opacity(alpha)
-            },
-        );
+        .left(px(slide_dir * 26.0 * (1.0 - tab_body_t)))
+        .opacity(tab_body_t)
+        .child(right_body);
 
-    let cover_size = if is_fullscreen {
-        s(440.0, scale)
-    } else {
-        s(540.0, scale)
-    };
-    let cover_hovered = handles.cover_hovered.get();
-    let cover_hover_cell = handles.cover_hovered.clone();
-    let notify_hover = on_notify.clone();
-
-    let cover_card = div()
-        .id("current-albumcover-playing")
-        .relative()
-        .size(cover_size)
-        .rounded(s(16.0, scale))
-        .bg(theme::glass_surface())
-        .border_1()
-        .border_color(theme::glass_rim_border())
-        .shadow(vec![theme::glass_shadow(scale)])
-        .overflow_hidden()
-        .on_hover(move |hovered, _, cx| {
-            if cover_hover_cell.replace(*hovered) != *hovered {
-                notify_hover(cx);
-            }
-        })
-        .when_some(cover_image, |el, render_img| {
-            el.child(
-                img(render_img)
-                    .size_full()
-                    .object_fit(ObjectFit::Cover)
-                    .rounded(s(16.0, scale)),
-            )
-        })
-        .when(cover_hovered && current.is_some(), |el| {
-            let st_fs = state_entity.clone();
-            let tip = if is_fullscreen {
-                "Exit fullscreen"
-            } else {
-                "Fullscreen"
-            };
-            let icon_path = if is_fullscreen {
-                "icons/fullscreen-exit.svg"
-            } else {
-                "icons/fullscreen.svg"
-            };
-            el.child(
-                div()
-                    .id("expanded-fullscreen-toggle")
-                    .absolute()
-                    .bottom(s(14.0, scale))
-                    .right(s(14.0, scale))
-                    .size(s(40.0, scale))
-                    .rounded(s(20.0, scale))
-                    .bg(theme::popover_bg())
-                    .border_1()
-                    .border_color(theme::glass_rim_border())
-                    .shadow(vec![theme::subtle_nav_shadow(scale)])
-                    .hover(|s_el| s_el.bg(theme::active_pill()))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .tooltip(move |_, cx| theme::TooltipPill::build(tip, scale, cx))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        st_fs.update(cx, |s, cx| s.toggle_expanded_fullscreen(cx));
-                    })
-                    .child(
-                        svg()
-                            .path(icon_path)
-                            .size(s(18.0, scale))
-                            .text_color(theme::text_primary()),
-                    ),
-            )
-        });
+    let tabs_hover_cell = handles.fs_tabs_hovered.clone();
+    let show_tabs = !is_fullscreen || handles.fs_tabs_hovered.get();
+    let tabs_op = motion::spring(
+        "expanded-fs-tabs-op",
+        if show_tabs { 1.0 } else { 0.0 },
+        MotionProfile::Hover,
+    )
+    .clamp(0.0, 1.0);
+    let notify_tabs = on_notify.clone();
 
     let left_pane = div()
         .flex_1()
@@ -445,47 +756,49 @@ pub fn render_expanded(
                 .overflow_hidden()
                 .child(
                     div()
+                        .id("expanded-tabs-hover-zone")
                         .relative()
                         .w_full()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .border_b_1()
-                        .border_color(theme::glass_border())
-                        .child(expanded_tab_header(
-                            "tab-upnext",
-                            "UP NEXT",
-                            tab == ExpandedTab::UpNext,
-                            scale,
-                            state_entity.clone(),
-                            ExpandedTab::UpNext,
-                        ))
-                        .child(expanded_tab_header(
-                            "tab-lyrics",
-                            "LYRICS",
-                            tab == ExpandedTab::Lyrics,
-                            scale,
-                            state_entity.clone(),
-                            ExpandedTab::Lyrics,
-                        ))
+                        .on_hover(move |hovered, _, cx| {
+                            if tabs_hover_cell.replace(*hovered) != *hovered {
+                                notify_tabs(cx);
+                            }
+                        })
                         .child(
                             div()
-                                .id("expanded-tab-underline")
-                                .absolute()
-                                .bottom_0()
-                                .h(s(2.0, scale))
-                                .w(relative(0.5))
-                                .bg(theme::text_primary())
-                                .with_animation(
-                                    SharedString::from(format!(
-                                        "expanded-underline-{tab_anim_gen}"
-                                    )),
-                                    Animation::new(Duration::from_millis(220))
-                                        .with_easing(ease_out_quint()),
-                                    move |anim_el, delta| {
-                                        let cur = prev_frac + (target_frac - prev_frac) * delta;
-                                        anim_el.left(relative(cur))
-                                    },
+                                .relative()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .border_b_1()
+                                .border_color(theme::glass_border())
+                                .opacity(tabs_op)
+                                .child(expanded_tab_header(
+                                    "tab-upnext",
+                                    "UP NEXT",
+                                    tab == ExpandedTab::UpNext,
+                                    scale,
+                                    state_entity.clone(),
+                                    ExpandedTab::UpNext,
+                                ))
+                                .child(expanded_tab_header(
+                                    "tab-lyrics",
+                                    "LYRICS",
+                                    tab == ExpandedTab::Lyrics,
+                                    scale,
+                                    state_entity.clone(),
+                                    ExpandedTab::Lyrics,
+                                ))
+                                .child(
+                                    div()
+                                        .id("expanded-tab-underline")
+                                        .absolute()
+                                        .bottom_0()
+                                        .left(relative(underline_frac))
+                                        .h(s(2.0, scale))
+                                        .w(relative(0.5))
+                                        .bg(theme::text_primary()),
                                 ),
                         ),
                 )
@@ -752,115 +1065,153 @@ fn render_fullscreen_controls(
         .child(
             div()
                 .flex()
-                .flex_row()
+                .flex_col()
                 .items_center()
-                .justify_center()
-                .gap(s(14.0, scale))
-                .child(fs_icon_btn(
-                    "fs-shuffle",
-                    "icons/shuffle.svg",
-                    shuffle,
-                    scale,
-                    {
-                        let st = state_entity.clone();
-                        move |cx| st.update(cx, |s, cx| s.toggle_shuffle(cx))
-                    },
-                ))
-                .child(fs_icon_btn(
-                    "fs-prev",
-                    "icons/skip-prev.svg",
-                    false,
-                    scale,
-                    {
-                        let st = state_entity.clone();
-                        move |cx| st.update(cx, |s, cx| s.prev_track(cx))
-                    },
-                ))
+                .gap(s(8.0, scale))
                 .child(
                     div()
-                        .id("fs-play-pause")
-                        .size(s(50.0, scale))
-                        .rounded(s(25.0, scale))
-                        .bg(theme::active_pill())
-                        .border_1()
-                        .border_color(theme::glass_rim_border())
-                        .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
-                        .cursor_pointer()
                         .flex()
+                        .flex_row()
                         .items_center()
                         .justify_center()
-                        .on_click({
-                            let st = state_entity.clone();
-                            move |_, _, cx| {
-                                cx.stop_propagation();
-                                st.update(cx, |s, cx| s.toggle_play_pause(cx));
-                            }
+                        .gap(s(14.0, scale))
+                        .child(fs_icon_btn(
+                            "fs-save",
+                            if is_saved {
+                                "icons/save-filled.svg"
+                            } else {
+                                "icons/save.svg"
+                            },
+                            is_saved,
+                            scale,
+                            {
+                                let st = state_entity.clone();
+                                move |cx| {
+                                    st.update(cx, |s, cx| s.toggle_save_track(track_save.clone(), cx))
+                                }
+                            },
+                        ))
+                        .child(fs_icon_btn(
+                            "fs-shuffle",
+                            "icons/shuffle.svg",
+                            shuffle,
+                            scale,
+                            {
+                                let st = state_entity.clone();
+                                move |cx| st.update(cx, |s, cx| s.toggle_shuffle(cx))
+                            },
+                        ))
+                        .child(fs_icon_btn(
+                            "fs-prev",
+                            "icons/skip-prev.svg",
+                            false,
+                            scale,
+                            {
+                                let st = state_entity.clone();
+                                move |cx| st.update(cx, |s, cx| s.prev_track(cx))
+                            },
+                        ))
+                        .child({
+                            let btn = div()
+                                .id("fs-play-pause")
+                                .size(s(50.0, scale))
+                                .rounded(s(25.0, scale))
+                                .border_1()
+                                .border_color(theme::glass_rim_border())
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click({
+                                    let st = state_entity.clone();
+                                    move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        st.update(cx, |s, cx| s.toggle_play_pause(cx));
+                                    }
+                                });
+                            theme::apply_smooth_hover(
+                                btn,
+                                "fs-play-pause",
+                                theme::active_pill(),
+                                theme::glass_surface_hover(),
+                            )
+                                .child(if is_buffering {
+                                    div()
+                                        .size(s(14.0, scale))
+                                        .rounded(s(7.0, scale))
+                                        .bg(theme::text_primary())
+                                        .into_any_element()
+                                } else if is_playing {
+                                    svg()
+                                        .path("icons/pause.svg")
+                                        .size(s(20.0, scale))
+                                        .text_color(theme::text_primary())
+                                        .into_any_element()
+                                } else {
+                                    svg()
+                                        .path("icons/play.svg")
+                                        .size(s(20.0, scale))
+                                        .ml(so(1.5, scale))
+                                        .text_color(theme::text_primary())
+                                        .into_any_element()
+                                })
                         })
-                        .child(if is_buffering {
-                            div()
-                                .size(s(14.0, scale))
-                                .rounded(s(7.0, scale))
-                                .bg(theme::text_primary())
-                                .into_any_element()
-                        } else if is_playing {
-                            svg()
-                                .path("icons/pause.svg")
-                                .size(s(20.0, scale))
-                                .text_color(theme::text_primary())
-                                .into_any_element()
-                        } else {
-                            svg()
-                                .path("icons/play.svg")
-                                .size(s(20.0, scale))
-                                .ml(so(1.5, scale))
-                                .text_color(theme::text_primary())
-                                .into_any_element()
+                        .child(fs_icon_btn(
+                            "fs-next",
+                            "icons/skip-next.svg",
+                            false,
+                            scale,
+                            {
+                                let st = state_entity.clone();
+                                move |cx| st.update(cx, |s, cx| s.next_track(cx))
+                            },
+                        ))
+                        .child(fs_icon_btn(
+                            "fs-repeat",
+                            repeat_icon,
+                            repeat_mode != RepeatMode::Off,
+                            scale,
+                            {
+                                let st = state_entity.clone();
+                                move |cx| st.update(cx, |s, cx| s.cycle_repeat(cx))
+                            },
+                        ))
+                        .child({
+                            let btn = div()
+                                .id("fs-mute")
+                                .size(s(36.0, scale))
+                                .rounded(s(18.0, scale))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click({
+                                    let st = state_entity.clone();
+                                    move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        st.update(cx, |s, cx| s.toggle_mute(cx));
+                                    }
+                                });
+                            theme::apply_smooth_button_bg(
+                                btn,
+                                "fs-mute",
+                                muted,
+                                theme::transparent(),
+                                theme::active_pill(),
+                                theme::glass_surface_hover(),
+                            )
+                            .child(
+                                svg()
+                                    .path("icons/volume.svg")
+                                    .size(s(18.0, scale))
+                                    .text_color(if muted {
+                                        theme::text_muted()
+                                    } else {
+                                        theme::text_primary()
+                                    }),
+                            )
                         }),
-                )
-                .child(fs_icon_btn(
-                    "fs-next",
-                    "icons/skip-next.svg",
-                    false,
-                    scale,
-                    {
-                        let st = state_entity.clone();
-                        move |cx| st.update(cx, |s, cx| s.next_track(cx))
-                    },
-                ))
-                .child(fs_icon_btn(
-                    "fs-repeat",
-                    repeat_icon,
-                    repeat_mode != RepeatMode::Off,
-                    scale,
-                    {
-                        let st = state_entity.clone();
-                        move |cx| st.update(cx, |s, cx| s.cycle_repeat(cx))
-                    },
-                ))
-                .child(fs_icon_btn(
-                    "fs-save",
-                    if is_saved {
-                        "icons/save-filled.svg"
-                    } else {
-                        "icons/save.svg"
-                    },
-                    is_saved,
-                    scale,
-                    {
-                        let st = state_entity.clone();
-                        move |cx| st.update(cx, |s, cx| s.toggle_save_track(track_save.clone(), cx))
-                    },
-                ))
-                .child(fs_icon_btn(
-                    "fs-mute",
-                    "icons/volume.svg",
-                    !muted,
-                    scale,
-                    {
-                        let st = state_entity.clone();
-                        move |cx| st.update(cx, |s, cx| s.toggle_mute(cx))
-                    },
-                )),
+                ),
         )
         .into_any_element()
 }
@@ -872,16 +1223,10 @@ fn fs_icon_btn(
     scale: f32,
     on_click: impl Fn(&mut App) + 'static,
 ) -> AnyElement {
-    div()
+    let btn = div()
         .id(id)
         .size(s(36.0, scale))
         .rounded(s(18.0, scale))
-        .bg(if highlighted {
-            theme::active_pill()
-        } else {
-            rgba(0x00000000)
-        })
-        .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
         .cursor_pointer()
         .flex()
         .items_center()
@@ -889,7 +1234,15 @@ fn fs_icon_btn(
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
             on_click(cx);
-        })
+        });
+    theme::apply_smooth_button_bg(
+        btn,
+        id,
+        highlighted,
+        rgba(0x00000000),
+        theme::active_pill(),
+        theme::glass_surface_hover(),
+    )
         .child(
             svg()
                 .path(icon_path)
@@ -911,18 +1264,19 @@ fn expanded_tab_header(
     state: Entity<EchoState>,
     target: ExpandedTab,
 ) -> impl IntoElement {
-    div()
+    let hdr = div()
         .id(id)
         .flex_1()
         .pb(s(12.0, scale))
+        .rounded(s(10.0, scale))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .hover(|s_el| s_el.bg(theme::glass_surface()))
         .on_click(move |_, _, cx| {
             state.update(cx, |s, cx| s.open_expanded_tab(target, cx));
-        })
+        });
+    theme::with_smooth_hover(hdr, id, theme::glass_surface(), s(10.0, scale))
         .child(
             div()
                 .text_size(s(22.0, scale))
@@ -946,12 +1300,14 @@ fn render_up_next(
     on_open_menu: OpenContextMenuFn,
     on_notify: Rc<dyn Fn(&mut App) + 'static>,
     scale: f32,
+    inline_scroll: bool,
     cx: &App,
 ) -> AnyElement {
     let state = state_entity.read(cx);
     if state.queue.tracks.is_empty() {
         return div()
-            .size_full()
+            .when(!inline_scroll, |el| el.size_full())
+            .when(inline_scroll, |el| el.w_full().py(s(16.0, scale)))
             .flex()
             .items_center()
             .justify_start()
@@ -962,7 +1318,8 @@ fn render_up_next(
     }
 
     let current_idx = state.queue.current_index;
-    let queue_len = state.queue.tracks.len();
+    let start_idx = current_idx.unwrap_or(0);
+    let visible_len = state.queue.tracks.len().saturating_sub(start_idx);
     let row_pitch = sf(70.0, scale) + sf(10.0, scale);
     let dragging_active = handles.drag_active.get();
     let drag_src = handles.drag_source_idx.get();
@@ -974,21 +1331,282 @@ fn render_up_next(
     let drag_start_cell = handles.drag_start_y.clone();
     let drag_active_cell = handles.drag_active.clone();
 
-    let scrollbar = render_v_scrollbar(
-        "upnext-v-scrollbar",
-        handles.up_next.clone(),
-        handles.up_next_bar_bounds.clone(),
-        handles.up_next_bar_dragging.clone(),
-        None,
-        scale,
-    );
+    let up_next_hovered_cell = handles.up_next_hovered.clone();
+    let up_next_bar_visible = handles.up_next_hovered.get() || handles.up_next_bar_dragging.get();
+    let up_next_scrolled = !inline_scroll && (-f32::from(handles.up_next.offset().y)) > 120.0;
+    let top_btn_hover_cell = handles.back_to_top_hovered.clone();
+    let top_btn_visible = handles.up_next_hovered.get() || handles.back_to_top_hovered.get();
+    let scroll_for_top = handles.up_next.clone();
+    let notify_top_hover = on_notify.clone();
+    let notify_top_click = on_notify.clone();
+    let notify_upnext_hover = on_notify.clone();
+
+    let scrollbar = if inline_scroll {
+        None
+    } else {
+        render_v_scrollbar(
+            "upnext-v-scrollbar",
+            handles.up_next.clone(),
+            handles.up_next_bar_bounds.clone(),
+            handles.up_next_bar_dragging.clone(),
+            None,
+            up_next_bar_visible,
+            scale,
+        )
+    };
+
+    let rows_iter = state.queue.tracks.iter().enumerate().skip(start_idx).map(|(idx, track)| {
+        let is_current = current_idx == Some(idx);
+        let is_dragged = dragging_active && drag_src == Some(idx);
+        let show_divider_above = dragging_active
+            && drag_dst == Some(idx)
+            && drag_src.is_some_and(|src| src > idx);
+        let show_divider_below = dragging_active
+            && drag_dst == Some(idx)
+            && drag_src.is_some_and(|src| src < idx);
+        let is_saved = state.saved_track_ids.contains(&track.id);
+        let cover = track
+            .thumbnail_url
+            .as_deref()
+            .and_then(|u| state.get_image(u));
+
+        let track_for_menu = track.clone();
+        let title_for_menu = track.title.clone();
+        let entity_for_menu = state_entity.clone();
+        let menu_cb = on_open_menu.clone();
+        let open_upnext_menu: Rc<dyn Fn(gpui::Point<Pixels>, &mut App) + 'static> =
+            Rc::new(move |position, cx| {
+                let mut items = Vec::new();
+                if !is_current {
+                    let e = entity_for_menu.clone();
+                    items.push(ContextMenuItem {
+                        label: "Play Next".into(),
+                        on_click: Box::new(move |cx| {
+                            e.update(cx, |s, cx| {
+                                s.play_next_from_queue(idx, cx);
+                            });
+                        }),
+                    });
+                }
+                {
+                    let e = entity_for_menu.clone();
+                    let tr = track_for_menu.clone();
+                    items.push(ContextMenuItem {
+                        label: if is_saved {
+                            "Remove from Saved".into()
+                        } else {
+                            "Save Song".into()
+                        },
+                        on_click: Box::new(move |cx| {
+                            e.update(cx, |s, cx| {
+                                s.toggle_save_track(tr.clone(), cx);
+                            });
+                        }),
+                    });
+                }
+                {
+                    let e = entity_for_menu.clone();
+                    items.push(ContextMenuItem {
+                        label: "Remove from Queue".into(),
+                        on_click: Box::new(move |cx| {
+                            e.update(cx, |s, cx| {
+                                s.remove_queue_track(idx, cx);
+                            });
+                        }),
+                    });
+                }
+                menu_cb(
+                    ContextMenuRequest {
+                        title: title_for_menu.clone(),
+                        position,
+                        items,
+                    },
+                    cx,
+                );
+            });
+        let open_upnext_menu_row = open_upnext_menu.clone();
+
+        let src_down = drag_src_cell.clone();
+        let dst_down = drag_dst_cell.clone();
+        let start_down = drag_start_cell.clone();
+        let active_down = drag_active_cell.clone();
+
+        let row_id = format!("upnext-row-{idx}-{}", track.id);
+        let base_bg = if is_current {
+            theme::active_pill()
+        } else {
+            theme::glass_surface()
+        };
+
+        let row = div()
+            .id(SharedString::from(row_id.clone()))
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(s(70.0, scale))
+            .px(s(13.0, scale))
+            .rounded(s(6.0, scale))
+            .when(is_dragged, |el| el.opacity(0.45))
+            .border_1()
+            .border_color(theme::glass_border())
+            .cursor_pointer()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(s(10.0, scale))
+            .on_mouse_down(MouseButton::Left, move |event, _, _| {
+                src_down.set(Some(idx));
+                dst_down.set(Some(idx));
+                start_down.set(f32::from(event.position.y));
+                active_down.set(false);
+            })
+            .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                cx.stop_propagation();
+                open_upnext_menu_row(event.position, cx);
+            });
+        theme::apply_smooth_hover(row, row_id, base_bg, theme::glass_surface_hover())
+            .when(show_divider_above, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left(s(4.0, scale))
+                        .right(s(4.0, scale))
+                        .top(if idx == start_idx {
+                            px(0.0)
+                        } else {
+                            s(-6.0, scale)
+                        })
+                        .h(s(2.0, scale))
+                        .rounded(s(1.0, scale))
+                        .bg(rgba(0xC8D0FF88)),
+                )
+            })
+            .when(show_divider_below, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left(s(4.0, scale))
+                        .right(s(4.0, scale))
+                        .bottom(s(-6.0, scale))
+                        .h(s(2.0, scale))
+                        .rounded(s(1.0, scale))
+                        .bg(rgba(0xC8D0FF88)),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s(12.0, scale))
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(s(50.0, scale))
+                            .rounded(s(4.0, scale))
+                            .bg(theme::glass_surface())
+                            .overflow_hidden()
+                            .when_some(cover, |el, render_img| {
+                                el.child(
+                                    img(render_img)
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(0.0))
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .text_size(s(18.0, scale))
+                                    .line_height(relative(1.15))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .truncate()
+                                    .child(track.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(s(14.0, scale))
+                                    .line_height(relative(1.15))
+                                    .text_color(theme::text_secondary())
+                                    .truncate()
+                                    .child(track.artist.clone()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(s(8.0, scale))
+                    .child(
+                        div()
+                            .text_size(s(14.0, scale))
+                            .text_color(theme::text_muted())
+                            .child(format_duration(track.duration_secs)),
+                    )
+                    .child({
+                        let more_id = format!("upnext-more-{idx}");
+                        let btn = div()
+                            .id(SharedString::from(more_id.clone()))
+                            .size(s(28.0, scale))
+                            .rounded(s(14.0, scale))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .tooltip(move |_, cx| {
+                                theme::TooltipPill::build("Queue options", scale, cx)
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            });
+                        theme::apply_smooth_hover(
+                            btn,
+                            more_id,
+                            theme::transparent(),
+                            theme::active_pill(),
+                        )
+                            .on_click(move |event, _, cx| {
+                                cx.stop_propagation();
+                                open_upnext_menu(event.position(), cx);
+                            })
+                            .child(
+                                svg()
+                                    .path("icons/more.svg")
+                                    .size(s(16.0, scale))
+                                    .text_color(theme::text_secondary()),
+                            )
+                    }),
+            )
+    });
 
     div()
         .id("expanded-upnext-container")
-        .size_full()
+        .relative()
+        .when(!inline_scroll, |el| el.size_full())
+        .when(inline_scroll, |el| el.w_full())
         .flex()
         .flex_row()
         .gap(s(8.0, scale))
+        .on_hover(move |hovered, _, cx| {
+            if up_next_hovered_cell.replace(*hovered) != *hovered {
+                notify_upnext_hover(cx);
+            }
+        })
         .on_mouse_move({
             let list_bounds = list_bounds_cell.clone();
             let src_cell = drag_src_cell.clone();
@@ -1008,10 +1626,15 @@ fn render_up_next(
                 if active_cell.get()
                     && let Some(bounds) = list_bounds.get()
                 {
-                    let scroll_y = (-f32::from(scroll.offset().y)).max(0.0);
+                    let scroll_y = if inline_scroll {
+                        0.0
+                    } else {
+                        (-f32::from(scroll.offset().y)).max(0.0)
+                    };
                     let rel_y = f32::from(event.position.y) - f32::from(bounds.origin.y) + scroll_y;
-                    let target = ((rel_y / row_pitch).floor().max(0.0) as usize)
-                        .min(queue_len.saturating_sub(1));
+                    let visual_target = ((rel_y / row_pitch).floor().max(0.0) as usize)
+                        .min(visible_len.saturating_sub(1));
+                    let target = start_idx + visual_target;
                     if dst_cell.get() != Some(target) {
                         dst_cell.set(Some(target));
                         notify(cx);
@@ -1055,7 +1678,27 @@ fn render_up_next(
                 }
             }
         })
-        .child(
+        .child(if inline_scroll {
+            div()
+                .flex_1()
+                .min_w_0()
+                .relative()
+                .flex()
+                .flex_col()
+                .gap(s(10.0, scale))
+                .children(rows_iter)
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            list_bounds_cell.set(Some(bounds));
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .size_full()
+                    .absolute()
+                    .inset_0(),
+                )
+        } else {
             div()
                 .flex_1()
                 .min_w_0()
@@ -1073,234 +1716,7 @@ fn render_up_next(
                         .flex()
                         .flex_col()
                         .gap(s(10.0, scale))
-                        .children(state.queue.tracks.iter().enumerate().map(|(idx, track)| {
-                            let is_current = current_idx == Some(idx);
-                            let is_dragged = dragging_active && drag_src == Some(idx);
-                            let show_divider_above = dragging_active
-                                && drag_dst == Some(idx)
-                                && drag_src.is_some_and(|src| src > idx);
-                            let show_divider_below = dragging_active
-                                && drag_dst == Some(idx)
-                                && drag_src.is_some_and(|src| src < idx);
-                            let is_saved = state.saved_track_ids.contains(&track.id);
-                            let cover = track
-                                .thumbnail_url
-                                .as_deref()
-                                .and_then(|u| state.get_image(u));
-
-                            let track_for_menu = track.clone();
-                            let title_for_menu = track.title.clone();
-                            let entity_for_menu = state_entity.clone();
-                            let menu_cb = on_open_menu.clone();
-
-                            let src_down = drag_src_cell.clone();
-                            let dst_down = drag_dst_cell.clone();
-                            let start_down = drag_start_cell.clone();
-                            let active_down = drag_active_cell.clone();
-
-                            div()
-                                .id(SharedString::from(format!("upnext-row-{idx}-{}", track.id)))
-                                .relative()
-                                .flex_none()
-                                .w_full()
-                                .h(s(70.0, scale))
-                                .px(s(13.0, scale))
-                                .rounded(s(6.0, scale))
-                                .bg(if is_current {
-                                    theme::active_pill()
-                                } else {
-                                    theme::glass_surface()
-                                })
-                                .when(is_dragged, |el| el.opacity(0.45))
-                                .border_1()
-                                .border_color(theme::glass_border())
-                                .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
-                                .cursor_pointer()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(s(10.0, scale))
-                                .on_mouse_down(MouseButton::Left, move |event, _, _| {
-                                    src_down.set(Some(idx));
-                                    dst_down.set(Some(idx));
-                                    start_down.set(f32::from(event.position.y));
-                                    active_down.set(false);
-                                })
-                                .when(show_divider_above, |el| {
-                                    el.child(
-                                        div()
-                                            .absolute()
-                                            .left(s(4.0, scale))
-                                            .right(s(4.0, scale))
-                                            .top(if idx == 0 {
-                                                px(0.0)
-                                            } else {
-                                                s(-6.0, scale)
-                                            })
-                                            .h(s(2.0, scale))
-                                            .rounded(s(1.0, scale))
-                                            .bg(rgba(0xC8D0FF88)),
-                                    )
-                                })
-                                .when(show_divider_below, |el| {
-                                    el.child(
-                                        div()
-                                            .absolute()
-                                            .left(s(4.0, scale))
-                                            .right(s(4.0, scale))
-                                            .bottom(s(-6.0, scale))
-                                            .h(s(2.0, scale))
-                                            .rounded(s(1.0, scale))
-                                            .bg(rgba(0xC8D0FF88)),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(s(12.0, scale))
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .size(s(50.0, scale))
-                                                .rounded(s(4.0, scale))
-                                                .bg(theme::glass_surface())
-                                                .overflow_hidden()
-                                                .when_some(cover, |el, render_img| {
-                                                    el.child(
-                                                        img(render_img)
-                                                            .size_full()
-                                                            .object_fit(ObjectFit::Cover),
-                                                    )
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(0.0))
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .child(
-                                                    div()
-                                                        .text_size(s(18.0, scale))
-                                                        .line_height(relative(1.15))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(theme::text_primary())
-                                                        .truncate()
-                                                        .child(track.title.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(s(14.0, scale))
-                                                        .line_height(relative(1.15))
-                                                        .text_color(theme::text_secondary())
-                                                        .truncate()
-                                                        .child(track.artist.clone()),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(s(8.0, scale))
-                                        .child(
-                                            div()
-                                                .text_size(s(14.0, scale))
-                                                .text_color(theme::text_muted())
-                                                .child(format_duration(track.duration_secs)),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!("upnext-more-{idx}")))
-                                                .size(s(28.0, scale))
-                                                .rounded(s(14.0, scale))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .hover(|s_el| s_el.bg(theme::active_pill()))
-                                                .cursor_pointer()
-                                                .tooltip(move |_, cx| {
-                                                    theme::TooltipPill::build(
-                                                        "Queue options",
-                                                        scale,
-                                                        cx,
-                                                    )
-                                                })
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                })
-                                                .on_click(move |event, _, cx| {
-                                                    cx.stop_propagation();
-                                                    let mut items = Vec::new();
-                                                    if !is_current {
-                                                        let e = entity_for_menu.clone();
-                                                        items.push(ContextMenuItem {
-                                                            label: "Play Next".into(),
-                                                            on_click: Box::new(move |cx| {
-                                                                e.update(cx, |s, cx| {
-                                                                    s.play_next_from_queue(idx, cx);
-                                                                });
-                                                            }),
-                                                        });
-                                                    }
-                                                    {
-                                                        let e = entity_for_menu.clone();
-                                                        let tr = track_for_menu.clone();
-                                                        items.push(ContextMenuItem {
-                                                            label: if is_saved {
-                                                                "Remove from Saved".into()
-                                                            } else {
-                                                                "Save Song".into()
-                                                            },
-                                                            on_click: Box::new(move |cx| {
-                                                                e.update(cx, |s, cx| {
-                                                                    s.toggle_save_track(
-                                                                        tr.clone(),
-                                                                        cx,
-                                                                    );
-                                                                });
-                                                            }),
-                                                        });
-                                                    }
-                                                    {
-                                                        let e = entity_for_menu.clone();
-                                                        items.push(ContextMenuItem {
-                                                            label: "Remove from Queue".into(),
-                                                            on_click: Box::new(move |cx| {
-                                                                e.update(cx, |s, cx| {
-                                                                    s.remove_queue_track(idx, cx);
-                                                                });
-                                                            }),
-                                                        });
-                                                    }
-                                                    menu_cb(
-                                                        ContextMenuRequest {
-                                                            title: title_for_menu.clone(),
-                                                            position: event.position(),
-                                                            items,
-                                                        },
-                                                        cx,
-                                                    );
-                                                })
-                                                .child(
-                                                    svg()
-                                                        .path("icons/more.svg")
-                                                        .size(s(16.0, scale))
-                                                        .text_color(theme::text_secondary()),
-                                                ),
-                                        ),
-                                )
-                        })),
+                        .children(rows_iter),
                 )
                 .child(
                     canvas(
@@ -1312,9 +1728,78 @@ fn render_up_next(
                     .size_full()
                     .absolute()
                     .inset_0(),
-                ),
-        )
+                )
+        })
         .when_some(scrollbar, |row, sb| row.child(sb))
+        .when(up_next_scrolled, |row| {
+            row.child(render_back_to_top_button(
+                "upnext-back-to-top",
+                "upnext-back-to-top-op",
+                top_btn_visible,
+                s(16.0, scale),
+                scale,
+                top_btn_hover_cell,
+                notify_top_hover,
+                notify_top_click,
+                scroll_for_top,
+            ))
+        })
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_back_to_top_button(
+    id: &'static str,
+    op_key: &'static str,
+    visible: bool,
+    bottom_offset: Pixels,
+    scale: f32,
+    hover_cell: Rc<Cell<bool>>,
+    notify_hover: Rc<dyn Fn(&mut App) + 'static>,
+    notify_click: Rc<dyn Fn(&mut App) + 'static>,
+    scroll_handle: ScrollHandle,
+) -> AnyElement {
+    let top_op = motion::spring(op_key, if visible { 1.0 } else { 0.0 }, MotionProfile::Hover)
+        .clamp(0.0, 1.0);
+    let hov_t = motion::hover_progress(id);
+    let bg = motion::lerp_rgba(rgba(0x141022CC), theme::active_pill(), hov_t);
+    div()
+        .id(id)
+        .occlude()
+        .absolute()
+        .bottom(bottom_offset)
+        .right(s(22.0, scale))
+        .size(s(38.0, scale))
+        .rounded(s(19.0, scale))
+        .bg(bg)
+        .border_1()
+        .border_color(theme::glass_rim_border())
+        .shadow(vec![theme::subtle_nav_shadow(scale)])
+        .opacity(top_op)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .tooltip(move |_, cx| theme::TooltipPill::build("Back to top", scale, cx))
+        .on_hover(move |hovered, window, cx| {
+            motion::set_hovered(id, *hovered, window);
+            if hover_cell.replace(*hovered) != *hovered {
+                notify_hover(cx);
+            }
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            scroll_handle.set_offset(point(px(0.0), px(0.0)));
+            window.refresh();
+            notify_click(cx);
+        })
+        .child(
+            svg()
+                .path("icons/chevron-up.svg")
+                .size(s(18.0, scale))
+                .text_color(theme::text_primary()),
+        )
         .into_any_element()
 }
 
@@ -1380,16 +1865,14 @@ fn render_lyrics(
                     .text_color(theme::text_secondary())
                     .child("No synchronized lyrics found for this track."),
             )
-            .child(
-                div()
+            .child({
+                let btn = div()
                     .id("lyrics-retry-idle")
                     .px(s(16.0, scale))
                     .py(s(8.0, scale))
                     .rounded(s(16.0, scale))
-                    .bg(theme::glass_surface())
                     .border_1()
                     .border_color(theme::glass_border())
-                    .hover(|s_el| s_el.bg(theme::active_pill()))
                     .cursor_pointer()
                     .text_size(s(14.0, scale))
                     .text_color(theme::text_primary())
@@ -1397,8 +1880,14 @@ fn render_lyrics(
                         let entity = state_entity.clone();
                         move |_, _, cx| entity.update(cx, |s, cx| s.retry_lyrics(cx))
                     })
-                    .child("Check Again"),
-            )
+                    .child("Check Again");
+                theme::apply_smooth_hover(
+                    btn,
+                    "lyrics-retry-idle",
+                    theme::glass_surface(),
+                    theme::active_pill(),
+                )
+            })
             .into_any_element(),
         LoadState::Error(msg) => div()
             .size_full()
@@ -1492,32 +1981,46 @@ fn render_lyrics(
                 .unwrap_or_else(|| sf(560.0, scale));
             let half_pad = px((vp_h * 0.42).max(120.0));
 
+            let lyrics_bar_visible =
+                handles.lyrics_hovered.get() || handles.lyrics_bar_dragging.get();
             let scrollbar = render_v_scrollbar(
                 "lyrics-v-scrollbar",
                 handles.lyrics.clone(),
                 handles.lyrics_bar_bounds.clone(),
                 handles.lyrics_bar_dragging.clone(),
                 Some(handles.lyrics_manual_scroll.clone()),
+                lyrics_bar_visible,
                 scale,
             );
 
             let vp_bounds_cell = handles.lyrics_viewport_bounds.clone();
+            let lyrics_hover_cell = handles.lyrics_hovered.clone();
             let manual_scroll_wheel = handles.lyrics_manual_scroll.clone();
             let manual_scroll_btn = handles.lyrics_manual_scroll.clone();
             let notify_wheel = on_notify.clone();
+            let notify_lyrics_hover = on_notify.clone();
+            let notify_resume_hover = on_notify.clone();
             let notify_btn = on_notify;
             let scroll_for_btn = handles.lyrics.clone();
             let vp_for_btn = handles.lyrics_viewport_bounds.clone();
             let line_bounds_for_btn = handles.lyrics_line_bounds.clone();
+            let resume_hovered = handles.resume_btn_hovered.get();
+            let resume_hover_cell = handles.resume_btn_hovered.clone();
             let show_resume_btn = manual_scrolled
                 && (data.sync_kind != SyncKind::Plain || cfg.auto_scroll_unsynced);
 
             div()
+                .id("expanded-lyrics-container")
                 .size_full()
                 .relative()
                 .flex()
                 .flex_row()
                 .gap(s(8.0, scale))
+                .on_hover(move |hovered, _, cx| {
+                    if lyrics_hover_cell.replace(*hovered) != *hovered {
+                        notify_lyrics_hover(cx);
+                    }
+                })
                 .child(
                     div()
                         .flex_1()
@@ -1583,9 +2086,9 @@ fn render_lyrics(
                                             let target_ms =
                                                 (line_start as i64 - cfg.offset_ms).max(0) as u64;
                                             let entity = state_entity.clone();
-                                            el.cursor_pointer()
-                                                .hover(|s_el| s_el.bg(theme::glass_surface()))
-                                                .on_click(move |_, _, cx| {
+                                            let line_id = format!("lyric-line-{idx}");
+                                            let clickable = el.cursor_pointer().on_click(
+                                                move |_, _, cx| {
                                                     manual_click.set(false);
                                                     entity.update(cx, |s, cx| {
                                                         s.seek_to(
@@ -1593,7 +2096,14 @@ fn render_lyrics(
                                                             cx,
                                                         );
                                                     });
-                                                })
+                                                },
+                                            );
+                                            theme::apply_smooth_hover(
+                                                clickable,
+                                                line_id,
+                                                theme::transparent(),
+                                                theme::glass_surface(),
+                                            )
                                         })
                                         .child(
                                             canvas(
@@ -1651,15 +2161,23 @@ fn render_lyrics(
                                     .px(s(16.0, scale))
                                     .py(s(8.0, scale))
                                     .rounded(s(18.0, scale))
-                                    .bg(theme::popover_bg())
+                                    .bg(if resume_hovered {
+                                        rgba(0x141022D8)
+                                    } else {
+                                        theme::glass_surface()
+                                    })
                                     .border_1()
                                     .border_color(theme::glass_rim_border())
                                     .shadow(vec![theme::subtle_nav_shadow(scale)])
-                                    .hover(|s_el| s_el.bg(theme::active_pill()))
                                     .cursor_pointer()
                                     .text_size(s(13.0, scale))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::text_primary())
+                                    .on_hover(move |hovered, _, cx| {
+                                        if resume_hover_cell.replace(*hovered) != *hovered {
+                                            notify_resume_hover(cx);
+                                        }
+                                    })
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })

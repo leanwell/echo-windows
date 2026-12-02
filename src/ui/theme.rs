@@ -2,12 +2,14 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, Background, BoxShadow, Context, Hsla, IntoElement,
-    ObjectFit, ParentElement, Pixels, Render, RenderImage, Rgba, SharedString, Size, Styled,
+    AnyElement, AnyView, App, AppContext as _, Background, BoxShadow, Context, Div, Hsla,
+    InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Pixels, Render,
+    RenderImage, Rgba, SharedString, Size, Stateful, StatefulInteractiveElement, Styled,
     StyledImage as _, Window, div, hsla, img, linear_color_stop, linear_gradient, point, px, rgba,
 };
 
 use crate::models::AmbientPalette;
+use crate::ui::motion;
 
 pub const FONT_FAMILY: &str = "Inter";
 pub const UI_SCALE_PRESETS: &[f32] = &[0.65, 0.78, 0.90, 1.00, 1.15];
@@ -22,6 +24,16 @@ pub fn s(base: f32, scale: f32) -> Pixels {
 
 pub fn so(base: f32, scale: f32) -> Pixels {
     px((base * scale).round())
+}
+
+pub fn top_nav_height_px(vp_h: f32, scale: f32) -> f32 {
+    let base = if vp_h < 620.0 { 56.0 } else { 67.0 };
+    (base * scale).round().max(1.0)
+}
+
+pub fn playback_bar_height_px(vp_h: f32, scale: f32) -> f32 {
+    let base = if vp_h < 620.0 { 82.0 } else { 100.0 };
+    (base * scale).round().max(1.0)
 }
 
 pub struct TooltipPill {
@@ -101,36 +113,225 @@ pub fn card_hover_black() -> Background {
     )
 }
 
+/// Attaches a spring-driven smooth hover + tactile click/press highlight to a Stateful<Div>.
+/// Call before adding foreground children so the animated highlight layer paints behind them.
+pub fn with_smooth_hover(
+    el: Stateful<Div>,
+    id: impl AsRef<str>,
+    hover_bg: Rgba,
+    radius: Pixels,
+) -> Stateful<Div> {
+    let id_str = id.as_ref().to_string();
+    let hover_t = motion::hover_progress(&id_str);
+    let press_t = motion::press_progress(&id_str);
+    let sleek = motion::current_settings().sleek_curves;
+
+    let id_hov = id_str.clone();
+    let id_down = id_str.clone();
+    let id_up = id_str.clone();
+    let id_up_out = id_str;
+
+    let fill_color = if sleek && press_t > 0.005 {
+        let base_hov = motion::scale_alpha(hover_bg, hover_t);
+        motion::lerp_rgba(base_hov, rgba(0xFFFFFF2A), press_t * 0.45)
+    } else {
+        motion::scale_alpha(hover_bg, hover_t)
+    };
+
+    el.relative()
+        .on_hover(move |hovered, window, _| {
+            motion::set_hovered(&id_hov, *hovered, window);
+            if !*hovered {
+                motion::set_pressed(&id_hov, false, window);
+            }
+        })
+        .on_mouse_down(MouseButton::Left, move |_, window, _| {
+            motion::set_pressed(&id_down, true, window);
+        })
+        .on_mouse_up(MouseButton::Left, move |_, window, _| {
+            motion::set_pressed(&id_up, false, window);
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, window, _| {
+            motion::set_pressed(&id_up_out, false, window);
+        })
+        .when(hover_t > 0.002 || (sleek && press_t > 0.002), |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(radius)
+                    .bg(fill_color),
+            )
+        })
+}
+
+/// Smoothly interpolates an element's own background between `base_bg` and `hover_bg`
+/// with tactile press feedback. Safe to call before or after adding children.
+pub fn apply_smooth_hover(
+    el: Stateful<Div>,
+    id: impl AsRef<str>,
+    base_bg: Rgba,
+    hover_bg: Rgba,
+) -> Stateful<Div> {
+    let id_str = id.as_ref().to_string();
+    let hover_t = motion::hover_progress(&id_str);
+    let press_t = motion::press_progress(&id_str);
+    let sleek = motion::current_settings().sleek_curves;
+
+    let id_hov = id_str.clone();
+    let id_down = id_str.clone();
+    let id_up = id_str.clone();
+    let id_up_out = id_str;
+
+    let mut bg = motion::lerp_rgba(base_bg, hover_bg, hover_t);
+    if sleek && press_t > 0.005 {
+        bg = motion::lerp_rgba(bg, rgba(0xFFFFFF30), press_t * 0.35);
+    }
+
+    el.bg(bg)
+        .on_hover(move |hovered, window, _| {
+            motion::set_hovered(&id_hov, *hovered, window);
+            if !*hovered {
+                motion::set_pressed(&id_hov, false, window);
+            }
+        })
+        .on_mouse_down(MouseButton::Left, move |_, window, _| {
+            motion::set_pressed(&id_down, true, window);
+        })
+        .on_mouse_up(MouseButton::Left, move |_, window, _| {
+            motion::set_pressed(&id_up, false, window);
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, window, _| {
+            motion::set_pressed(&id_up_out, false, window);
+        })
+}
+
+/// Smoothly transitions an element's background between `inactive_bg` and `active_bg`
+/// using a CSS-like short delay + smooth ease-in-out, layered with smooth hover and press.
+pub fn apply_smooth_button_bg(
+    el: Stateful<Div>,
+    id: impl AsRef<str>,
+    active: bool,
+    inactive_bg: Rgba,
+    active_bg: Rgba,
+    hover_bg: Rgba,
+) -> Stateful<Div> {
+    let id_str = id.as_ref().to_string();
+    let active_t = motion::transition_delayed(&format!("{id_str}-active"), active, 45.0, 220.0);
+    let hover_t = motion::hover_progress(&id_str);
+    let press_t = motion::press_progress(&id_str);
+    let sleek = motion::current_settings().sleek_curves;
+
+    let id_hov = id_str.clone();
+    let id_down = id_str.clone();
+    let id_up = id_str.clone();
+    let id_up_out = id_str;
+
+    let inactive_with_hover = motion::lerp_rgba(inactive_bg, hover_bg, hover_t);
+    let active_with_hover = motion::lerp_rgba(active_bg, rgba(0xFFFFFF26), hover_t * 0.25);
+    let mut bg = motion::lerp_rgba(inactive_with_hover, active_with_hover, active_t);
+    if sleek && press_t > 0.005 {
+        bg = motion::lerp_rgba(bg, rgba(0xFFFFFF30), press_t * 0.35);
+    }
+
+    el.bg(bg)
+        .on_hover(move |hovered, window, _| {
+            motion::set_hovered(&id_hov, *hovered, window);
+            if !*hovered {
+                motion::set_pressed(&id_hov, false, window);
+            }
+        })
+        .on_mouse_down(MouseButton::Left, move |_, window, _| {
+            motion::set_pressed(&id_down, true, window);
+        })
+        .on_mouse_up(MouseButton::Left, move |_, window, _| {
+            motion::set_pressed(&id_up, false, window);
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, window, _| {
+            motion::set_pressed(&id_up_out, false, window);
+        })
+}
+
+pub fn transparent() -> Rgba {
+    rgba(0x00000000)
+}
+
 pub fn frosted_glass_layers(
     frosted: Option<Arc<RenderImage>>,
     viewport: Size<Pixels>,
     align_bottom: bool,
-    shader_visible: bool,
+    frosted_opacity: f32,
 ) -> AnyElement {
+    let op = frosted_opacity.clamp(0.0, 1.0);
     div()
         .absolute()
         .inset_0()
         .overflow_hidden()
-        .when(!shader_visible, |container| {
+        .when(op > 0.005, |container| {
             container.when_some(frosted, |el, render_img| {
                 el.child(
-                    img(render_img)
-                        .w(viewport.width)
-                        .h(viewport.height)
-                        .object_fit(ObjectFit::Cover)
+                    div()
                         .absolute()
-                        .left_0()
-                        .when(align_bottom, |i| i.bottom_0())
-                        .when(!align_bottom, |i| i.top_0()),
+                        .inset_0()
+                        .opacity(op)
+                        .child(
+                            img(render_img)
+                                .w(viewport.width)
+                                .h(viewport.height)
+                                .object_fit(ObjectFit::Cover)
+                                .absolute()
+                                .left_0()
+                                .when(align_bottom, |i| i.bottom_0())
+                                .when(!align_bottom, |i| i.top_0()),
+                        ),
                 )
             })
         })
-        .child(div().absolute().inset_0().bg(if shader_visible {
-            rgba(0xFFFFFF0C)
-        } else {
-            rgba(0x16122424)
-        }))
+        .child(div().absolute().inset_0().bg(rgba(0xFFFFFF0C)))
         .child(div().absolute().inset_0().bg(glass_sheen()))
+        .into_any_element()
+}
+
+pub fn floating_glass_layers(
+    palette: AmbientPalette,
+    angle_deg: f32,
+    corner_radius: Pixels,
+) -> AnyElement {
+    let p = palette.primary_hsl;
+    let sec = palette.secondary_hsl;
+    let primary_c = hsla(p[0], p[1], (p[2] + 0.08).clamp(0.20, 0.34), 0.82);
+    let secondary_c = hsla(sec[0], sec[1], (sec[2] + 0.08).clamp(0.18, 0.32), 0.82);
+
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(corner_radius)
+        .overflow_hidden()
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(corner_radius)
+                .bg(linear_gradient(
+                    angle_deg,
+                    linear_color_stop(primary_c, 0.0),
+                    linear_color_stop(secondary_c, 1.0),
+                )),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(corner_radius)
+                .bg(rgba(0xFFFFFF10)),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(corner_radius)
+                .bg(glass_sheen()),
+        )
         .into_any_element()
 }
 

@@ -1,29 +1,34 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context,
-    Corners, Entity, FocusHandle, Focusable, FontWeight, ImageSource, InteractiveElement,
-    IntoElement, MouseButton, ObjectFit, ParentElement, Pixels, Point, Render, Resource,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage as _, Subscription, Task, Window,
-    canvas, div, ease_out_quint, hsla, img, linear_color_stop, linear_gradient, point, px,
-    relative, rgba,
+    Corners, Entity, FocusHandle, Focusable, FontWeight, Hsla, ImageSource, InteractiveElement,
+    IntoElement, MouseButton, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage,
+    Resource, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, Subscription,
+    Task, Window, canvas, div, ease_out_quint, hsla, img, linear_color_stop, linear_gradient,
+    point, px, relative, rgba, svg,
 };
 
 use crate::actions::{
     CloseOverlay, FocusSearch, NextTrack, PrevTrack, SeekBackward, SeekForward, ToggleExpanded,
     ToggleMute, TogglePlayPause, VolumeDown, VolumeUp,
 };
-use crate::models::{ExpandedTab, LoadState, LyricsAlign, LyricsTheme, Route, SettingsTab};
-use crate::state::EchoState;
+use crate::models::{
+    AmbientPalette, ExpandedTab, LoadState, LyricsAlign, LyricsTheme, MotionSettings, Route,
+    SettingsTab, ShaderSettings,
+};
+use crate::state::{EchoState, TOAST_DURATION_MS};
 use crate::ui::carousel::{
-    CardHoverState, ContextMenuRequest, HoverCardFn, OpenContextMenuFn,
+    CardHoverState, ContextMenuItem, ContextMenuRequest, HoverCardFn, OpenContextMenuFn,
 };
 use crate::ui::dashboard::{DashboardScrollHandles, render_dashboard};
 use crate::ui::expanded::{ExpandedScrollHandles, render_expanded};
+use crate::ui::motion::{self, MotionProfile};
 use crate::ui::playback_bar::{PlaybackBarState, render_playback_bar};
 use crate::ui::text_input::SearchInput;
 use crate::ui::theme::{self, s, sf};
@@ -82,33 +87,86 @@ pub struct EchoApp {
     pub slider_drag: SliderDragState,
     pub live_search_dismissed: bool,
     pub active_menu: Option<ActiveContextMenu>,
-    last_nav_idx: usize,
-    prev_nav_idx: usize,
-    nav_anim_gen: u64,
-    was_expanded: bool,
+    closing_menu: Option<ActiveContextMenu>,
     last_expanded_tab: Option<ExpandedTab>,
-    closing_expanded_tab: Option<ExpandedTab>,
-    expanded_anim_gen: u64,
-    _expanded_close_task: Option<Task<()>>,
-    was_search_open: bool,
-    search_closing: bool,
-    search_anim_gen: u64,
-    _search_close_task: Option<Task<()>>,
     exp_prev_tab: ExpandedTab,
-    exp_tab_anim_gen: u64,
     last_dash_route: Route,
-    route_anim_gen: u64,
-    settings_anim_gen: u64,
-    was_live_search: bool,
-    live_search_anim_gen: u64,
-    menu_anim_gen: u64,
+    update_check_status: Option<String>,
+    volume_tip_seq: u64,
+    _volume_tip_task: Option<Task<()>>,
     last_toast: Option<String>,
+    closing_toast: Option<String>,
     toast_anim_gen: u64,
+    last_os_fullscreen: bool,
     marquee_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EchoApp {
+    fn set_settings_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.settings_open != open {
+            self.settings_open = open;
+            cx.notify();
+        }
+    }
+
+    fn close_menu(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = self.active_menu.take() {
+            self.closing_menu = Some(menu);
+            cx.notify();
+        }
+    }
+
+    fn toggle_volume_popover(&mut self, cx: &mut Context<Self>) {
+        self.playback_bar.volume_popover_open = !self.playback_bar.volume_popover_open;
+        cx.notify();
+    }
+
+    fn trigger_volume_tip(&mut self, cx: &mut Context<Self>) {
+        let was_visible = self.playback_bar.volume_tip_visible.get();
+        let was_fading = self.playback_bar.volume_tip_fading.get();
+        self.playback_bar.volume_tip_visible.set(true);
+        self.playback_bar.volume_tip_fading.set(false);
+        if !was_visible || was_fading {
+            let next_gen = self.playback_bar.volume_tip_anim_gen.get().wrapping_add(1);
+            self.playback_bar.volume_tip_anim_gen.set(next_gen);
+        }
+        self.volume_tip_seq = self.volume_tip_seq.wrapping_add(1);
+        let seq = self.volume_tip_seq;
+        let view_weak = cx.entity().downgrade();
+        self._volume_tip_task = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(950))
+                .await;
+            let should_fade = view_weak
+                .update(cx, |this, cx| {
+                    if this.volume_tip_seq == seq && !this.playback_bar.volume_dragging.get() {
+                        this.playback_bar.volume_tip_fading.set(true);
+                        let next_gen = this.playback_bar.volume_tip_anim_gen.get().wrapping_add(1);
+                        this.playback_bar.volume_tip_anim_gen.set(next_gen);
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !should_fade {
+                return;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(240))
+                .await;
+            let _ = view_weak.update(cx, |this, cx| {
+                if this.volume_tip_seq == seq && !this.playback_bar.volume_dragging.get() {
+                    this.playback_bar.volume_tip_visible.set(false);
+                    this.playback_bar.volume_tip_fading.set(false);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     pub fn new(state: Entity<EchoState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
@@ -155,6 +213,15 @@ impl EchoApp {
                 root_focus_esc.focus(window);
             }));
 
+            let view_click = view_weak.clone();
+            input.on_click = Some(Rc::new(move |_, cx| {
+                let _ = view_click.update(cx, |this, cx| {
+                    this.live_search_dismissed = false;
+                    this.active_menu = None;
+                    cx.notify();
+                });
+            }));
+
             input
         });
 
@@ -181,28 +248,17 @@ impl EchoApp {
             slider_drag: SliderDragState::default(),
             live_search_dismissed: false,
             active_menu: None,
-            last_nav_idx: 0,
-            prev_nav_idx: 0,
-            nav_anim_gen: 0,
-            was_expanded: false,
+            closing_menu: None,
             last_expanded_tab: None,
-            closing_expanded_tab: None,
-            expanded_anim_gen: 0,
-            _expanded_close_task: None,
-            was_search_open: false,
-            search_closing: false,
-            search_anim_gen: 0,
-            _search_close_task: None,
             exp_prev_tab: ExpandedTab::UpNext,
-            exp_tab_anim_gen: 0,
             last_dash_route: Route::Home,
-            route_anim_gen: 0,
-            settings_anim_gen: 0,
-            was_live_search: false,
-            live_search_anim_gen: 0,
-            menu_anim_gen: 0,
+            update_check_status: None,
+            volume_tip_seq: 0,
+            _volume_tip_task: None,
             last_toast: None,
+            closing_toast: None,
             toast_anim_gen: 0,
+            last_os_fullscreen: false,
             marquee_task: None,
             _subscriptions: vec![sub_state, sub_window],
         }
@@ -223,17 +279,20 @@ impl Render for EchoApp {
             palette,
             angle_deg,
             blurred_frames,
+            prev_blurred_frames,
             cover_luminance,
             beat_pulse,
             shader_cfg,
+            motion_cfg,
             shader_transition_gen,
+            ambient_timer_active,
             expanded_fullscreen,
             error_banner,
             toast_message,
             scale,
             search_open,
             live_query,
-            is_playing,
+            search_history,
         ) = {
             let s = self.state.read(cx);
             (
@@ -242,21 +301,32 @@ impl Render for EchoApp {
                 s.ambient_palette,
                 s.ambient_angle_deg,
                 s.active_cover_blurred_frames.clone(),
+                s.prev_cover_blurred_frames.clone(),
                 s.active_cover_luminance,
                 s.beat_pulse,
                 s.shader_settings,
+                s.motion_settings,
                 s.shader_transition_gen,
+                s.ambient_timer_active(),
                 s.expanded_fullscreen,
                 s.error_banner.clone(),
                 s.toast_message.clone(),
                 s.ui_scale,
                 s.search_open,
                 s.live_search_query.clone(),
-                s.is_playing,
+                s.search_history.clone(),
             )
         };
 
-        let want_marquee = self.playback_bar.marquee_needed.get() && is_playing;
+        motion::tick_frame(motion_cfg);
+
+        if (self.search_input.read(cx).ui_scale - scale).abs() > 0.001 {
+            self.search_input.update(cx, |input, _| {
+                input.ui_scale = scale;
+            });
+        }
+
+        let want_marquee = self.playback_bar.marquee_needed.get() && !ambient_timer_active;
         if want_marquee && self.marquee_task.is_none() {
             let view_weak = cx.entity().downgrade();
             self.marquee_task = Some(cx.spawn(async move |_, cx| {
@@ -267,7 +337,7 @@ impl Render for EchoApp {
                     let keep_going = view_weak
                         .update(cx, |this, cx| {
                             let active = this.playback_bar.marquee_needed.get()
-                                && this.state.read(cx).is_playing;
+                                && !this.state.read(cx).ambient_timer_active();
                             if active {
                                 cx.notify();
                             } else {
@@ -285,110 +355,93 @@ impl Render for EchoApp {
             self.marquee_task = None;
         }
 
-        if (self.search_input.read(cx).ui_scale - scale).abs() > 0.001 {
-            self.search_input.update(cx, |input, _| {
-                input.ui_scale = scale;
-            });
-        }
-
         let nav_route = match &route {
             Route::Expanded(_) => &prev_dashboard,
             other => other,
         };
         if nav_route != &self.last_dash_route {
             self.last_dash_route = nav_route.clone();
-            self.route_anim_gen = self.route_anim_gen.wrapping_add(1);
+            motion::trigger_from("dash-route-enter", 0.0, 1.0, MotionProfile::Route);
         }
-        if let Some(cur_nav_idx) = match nav_route {
-            Route::Home => Some(0usize),
-            Route::Discover => Some(1usize),
-            Route::Saved => Some(2usize),
-            _ => None,
-        } && cur_nav_idx != self.last_nav_idx
-        {
-            self.prev_nav_idx = self.last_nav_idx;
-            self.last_nav_idx = cur_nav_idx;
-            self.nav_anim_gen = self.nav_anim_gen.wrapping_add(1);
-        }
+        let route_t = motion::spring("dash-route-enter", 1.0, MotionProfile::Route).clamp(0.0, 1.0);
 
         let current_expanded = match route {
             Route::Expanded(tab) => Some(tab),
             _ => None,
         };
         let is_expanded = current_expanded.is_some();
-
-        if !self.was_expanded && is_expanded {
-            self.closing_expanded_tab = None;
-            self._expanded_close_task = None;
-            self.expanded_anim_gen = self.expanded_anim_gen.wrapping_add(1);
-            self.was_expanded = true;
-            if let Some(tab) = current_expanded {
-                self.exp_prev_tab = tab;
-                self.exp_tab_anim_gen = 0;
-            }
-            self.last_expanded_tab = current_expanded;
-        } else if self.was_expanded && !is_expanded {
-            self.closing_expanded_tab = self.last_expanded_tab.or(Some(ExpandedTab::UpNext));
-            self.expanded_anim_gen = self.expanded_anim_gen.wrapping_add(1);
-            self.was_expanded = false;
-            let view_weak = cx.entity().downgrade();
-            self._expanded_close_task = Some(cx.spawn(async move |_, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(290))
-                    .await;
-                let _ = view_weak.update(cx, |this, cx| {
-                    if !this.was_expanded {
-                        this.closing_expanded_tab = None;
-                        cx.notify();
-                    }
-                });
-            }));
-        } else if let Some(tab) = current_expanded {
+        if let Some(tab) = current_expanded {
             if let Some(prev) = self.last_expanded_tab
                 && prev != tab
             {
                 self.exp_prev_tab = prev;
-                self.exp_tab_anim_gen = self.exp_tab_anim_gen.wrapping_add(1);
+                motion::trigger_from("expanded-tab-enter", 0.0, 1.0, MotionProfile::Route);
             }
-            self.last_expanded_tab = current_expanded;
+            self.last_expanded_tab = Some(tab);
         }
 
-        let active_expanded_tab = current_expanded.or(self.closing_expanded_tab);
-
-        if !self.was_search_open && search_open {
-            self.search_closing = false;
-            self._search_close_task = None;
-            self.search_anim_gen = self.search_anim_gen.wrapping_add(1);
-            self.was_search_open = true;
-        } else if self.was_search_open && !search_open {
-            self.search_closing = true;
-            self.search_anim_gen = self.search_anim_gen.wrapping_add(1);
-            self.was_search_open = false;
-            let view_weak = cx.entity().downgrade();
-            self._search_close_task = Some(cx.spawn(async move |_, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(230))
-                    .await;
-                let _ = view_weak.update(cx, |this, cx| {
-                    if !this.was_search_open {
-                        this.search_closing = false;
-                        cx.notify();
-                    }
-                });
-            }));
-        }
+        let exp_t = motion::spring_initial(
+            "expanded-sheet-open",
+            0.0,
+            if is_expanded { 1.0 } else { 0.0 },
+            MotionProfile::Sheet,
+        )
+        .clamp(0.0, 1.0);
+        let active_expanded_tab = if is_expanded || exp_t > 0.01 {
+            current_expanded.or(self.last_expanded_tab)
+        } else {
+            None
+        };
 
         let is_full_search = matches!(route, Route::Search);
         let in_fullscreen = is_expanded && expanded_fullscreen;
+        if in_fullscreen != self.last_os_fullscreen {
+            self.last_os_fullscreen = in_fullscreen;
+            if window.is_fullscreen() != in_fullscreen {
+                window.toggle_fullscreen();
+            }
+        }
         let (primary_c, secondary_c) = theme::palette_hsla(palette);
-        let vp_h = f32::from(window.viewport_size().height).max(400.0);
+        let vp_size = window.viewport_size();
+        let vp_w = f32::from(vp_size.width).max(360.0);
+        let vp_h = f32::from(vp_size.height).max(400.0);
+        let nav_h_px = if in_fullscreen {
+            0.0
+        } else {
+            theme::top_nav_height_px(vp_h, scale)
+        };
+        let bar_h_px = if in_fullscreen {
+            0.0
+        } else {
+            theme::playback_bar_height_px(vp_h, scale)
+        };
+        let sheet_travel_h = (vp_h - nav_h_px - bar_h_px).max(240.0);
+        let browse_shader = shader_cfg.enabled
+            && shader_cfg.show_on_browse_pages
+            && (blurred_frames.is_some() || prev_blurred_frames.is_some());
+        let bar_frosted_opacity = if browse_shader {
+            0.0
+        } else {
+            (1.0 - exp_t).clamp(0.0, 1.0)
+        };
+        let pulse_mult = if shader_cfg.audio_reactive {
+            1.0 + beat_pulse * (shader_cfg.scale_boost_pct / 100.0)
+        } else {
+            1.0
+        };
+        let dim_alpha = if shader_cfg.dim_bright_artwork && cover_luminance > 0.50 {
+            let excess = ((cover_luminance - 0.50) / 0.50).clamp(0.0, 1.0);
+            (excess * shader_cfg.dim_strength).clamp(0.0, 0.75)
+        } else {
+            0.0
+        };
 
         let view_handle = cx.entity().clone();
         let menu_handle = view_handle.clone();
         let open_menu_cb: OpenContextMenuFn = Rc::new(move |req, cx| {
             menu_handle.update(cx, |this, cx| {
+                this.closing_menu = None;
                 this.active_menu = Some(ActiveContextMenu::from(req));
-                this.menu_anim_gen = this.menu_anim_gen.wrapping_add(1);
                 cx.notify();
             });
         });
@@ -407,32 +460,32 @@ impl Render for EchoApp {
             expanded_notify_handle.update(cx, |_, cx| cx.notify());
         });
 
-        let dashboard_view = render_dashboard(
-            &self.state,
-            &self.dashboard_scrolls,
-            &self.card_hover,
-            &hover_card_cb,
-            open_menu_cb.clone(),
-            window,
-            cx,
-        );
+        let show_dashboard = !is_expanded || exp_t < 0.99;
+        let dashboard_view = if show_dashboard {
+            render_dashboard(
+                &self.state,
+                &self.dashboard_scrolls,
+                &self.card_hover,
+                &hover_card_cb,
+                open_menu_cb.clone(),
+                window,
+                cx,
+            )
+        } else {
+            div().into_any_element()
+        };
         let expanded_view = active_expanded_tab.map(|tab| {
             render_expanded(
                 &self.state,
                 tab,
                 self.exp_prev_tab,
-                self.exp_tab_anim_gen,
                 &mut self.expanded_scrolls,
-                open_menu_cb,
+                open_menu_cb.clone(),
                 expanded_notify_cb,
                 window,
                 cx,
             )
         });
-
-        let exp_gen = self.expanded_anim_gen;
-        let opening_exp = is_expanded;
-        let route_anim_gen = self.route_anim_gen;
 
         if error_banner != self.last_error_banner {
             self.last_error_banner = error_banner.clone();
@@ -446,6 +499,7 @@ impl Render for EchoApp {
         let details_toggle_handle = view_handle.clone();
         let settings_toggle_handle = view_handle.clone();
         let volume_toggle_handle = view_handle.clone();
+        let volume_adjust_handle = view_handle.clone();
         let bar_notify_handle = view_handle.clone();
         let has_current_track = self.state.read(cx).current_track().is_some();
         let is_copied = error_banner
@@ -454,47 +508,101 @@ impl Render for EchoApp {
 
         let show_live_search = search_open
             && !self.live_search_dismissed
-            && !is_expanded
+            && !in_fullscreen
             && !is_full_search
-            && live_query.chars().count() >= 2;
+            && (live_query.chars().count() >= 2 || !search_history.is_empty());
 
-        if show_live_search && !self.was_live_search {
-            self.live_search_anim_gen = self.live_search_anim_gen.wrapping_add(1);
-        }
-        self.was_live_search = show_live_search;
+        let live_search_t = motion::spring_initial(
+            "live-search-open",
+            0.0,
+            if show_live_search { 1.0 } else { 0.0 },
+            MotionProfile::Panel,
+        )
+        .clamp(0.0, 1.0);
 
         if toast_message != self.last_toast {
-            if toast_message.is_some() {
+            if let Some(ref msg) = toast_message {
                 self.toast_anim_gen = self.toast_anim_gen.wrapping_add(1);
+                self.closing_toast = Some(msg.clone());
+            } else if let Some(prev) = self.last_toast.take() {
+                self.closing_toast = Some(prev);
             }
             self.last_toast = toast_message.clone();
         }
+        let toast_t = motion::spring_initial(
+            "toast-open",
+            0.0,
+            if toast_message.is_some() { 1.0 } else { 0.0 },
+            MotionProfile::Panel,
+        )
+        .clamp(0.0, 1.0);
+        if toast_message.is_none() && toast_t <= 0.01 {
+            self.closing_toast = None;
+        }
 
-        let live_search_overlay = if show_live_search {
+        let live_search_overlay = if show_live_search || live_search_t > 0.01 {
             Some(render_live_search_dropdown(
                 &self.state,
                 &self.focus_handle,
                 &view_handle,
-                self.live_search_anim_gen,
+                live_search_t,
+                palette,
+                angle_deg,
                 scale,
+                vp_w,
+                vp_h,
+                open_menu_cb,
                 cx,
             ))
         } else {
             None
         };
 
-        let context_menu_overlay = self.active_menu.as_ref().map(|menu| {
-            render_context_menu_overlay(menu, &view_handle, self.menu_anim_gen, scale, window)
-        });
+        let menu_t = motion::spring_initial(
+            "context-menu-open",
+            0.0,
+            if self.active_menu.is_some() { 1.0 } else { 0.0 },
+            MotionProfile::Panel,
+        )
+        .clamp(0.0, 1.0);
+        if self.active_menu.is_none() && menu_t <= 0.01 {
+            self.closing_menu = None;
+        }
+        let context_menu_overlay = self
+            .active_menu
+            .as_ref()
+            .or_else(|| (menu_t > 0.01).then_some(self.closing_menu.as_ref()).flatten())
+            .map(|menu| {
+                render_context_menu_overlay(
+                    menu,
+                    &view_handle,
+                    palette,
+                    angle_deg,
+                    menu_t,
+                    scale,
+                    window,
+                )
+            });
 
-        let settings_overlay = if self.settings_open {
+        let settings_t = motion::spring_initial(
+            "settings-modal-open",
+            0.0,
+            if self.settings_open { 1.0 } else { 0.0 },
+            MotionProfile::Panel,
+        )
+        .clamp(0.0, 1.0);
+        let settings_overlay = if self.settings_open || settings_t > 0.01 {
             Some(render_settings_modal(
                 &self.state,
                 &view_handle,
                 self.settings_tab,
+                self.update_check_status.clone(),
                 &self.slider_drag,
-                self.settings_anim_gen,
+                settings_t,
+                palette,
+                angle_deg,
                 scale,
+                vp_w,
                 vp_h,
                 cx,
             ))
@@ -502,10 +610,36 @@ impl Render for EchoApp {
             None
         };
 
-        let toast_overlay =
-            toast_message.map(|msg| render_toast_banner(msg, self.toast_anim_gen, scale));
+        let toast_overlay = toast_message
+            .as_ref()
+            .or_else(|| (toast_t > 0.01).then_some(self.closing_toast.as_ref()).flatten())
+            .map(|msg| {
+                render_toast_banner(
+                    msg.clone(),
+                    self.toast_anim_gen,
+                    toast_t,
+                    palette,
+                    angle_deg,
+                    scale,
+                    vp_w,
+                    vp_h,
+                )
+            });
 
-        let error_details_overlay = if self.error_details_open {
+        let error_modal_t = motion::spring_initial(
+            "error-modal-open",
+            0.0,
+            if self.error_details_open && error_banner.is_some() {
+                1.0
+            } else {
+                0.0
+            },
+            MotionProfile::Panel,
+        )
+        .clamp(0.0, 1.0);
+        let error_details_overlay = if (self.error_details_open || error_modal_t > 0.01)
+            && error_banner.is_some()
+        {
             error_banner.as_ref().map(|msg| {
                 render_error_details_modal(
                     msg.clone(),
@@ -513,6 +647,7 @@ impl Render for EchoApp {
                     has_current_track,
                     &self.state,
                     &view_handle,
+                    error_modal_t,
                     scale,
                 )
             })
@@ -540,8 +675,8 @@ impl Render for EchoApp {
                 this.search_input.read(cx).focus(window);
             }))
             .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
-                if this.active_menu.take().is_some() {
-                    cx.notify();
+                if this.active_menu.is_some() {
+                    this.close_menu(cx);
                     return;
                 }
                 if this.error_details_open {
@@ -550,15 +685,11 @@ impl Render for EchoApp {
                     return;
                 }
                 if this.settings_open {
-                    this.settings_open = false;
-                    cx.notify();
+                    this.set_settings_open(false, cx);
                     return;
                 }
                 if this.playback_bar.volume_popover_open {
-                    this.playback_bar.volume_popover_open = false;
-                    this.playback_bar.volume_anim_gen =
-                        this.playback_bar.volume_anim_gen.wrapping_add(1);
-                    cx.notify();
+                    this.toggle_volume_popover(cx);
                     return;
                 }
                 let (search_open, in_expanded, in_fs) = {
@@ -597,12 +728,14 @@ impl Render for EchoApp {
                     let next = (s.volume + 0.05).min(1.0);
                     s.set_volume(next, cx);
                 });
+                this.trigger_volume_tip(cx);
             }))
             .on_action(cx.listener(|this, _: &VolumeDown, _, cx| {
                 this.state.update(cx, |s, cx| {
                     let next = (s.volume - 0.05).max(0.0);
                     s.set_volume(next, cx);
                 });
+                this.trigger_volume_tip(cx);
             }))
             .size_full()
             .relative()
@@ -625,115 +758,25 @@ impl Render for EchoApp {
                     )
                     .child(div().absolute().inset_0().bg(theme::dashboard_tint())),
             )
-            .when(
-                active_expanded_tab.is_some()
-                    || (shader_cfg.enabled
-                        && shader_cfg.show_on_browse_pages
-                        && blurred_frames.is_some()),
-                |el| {
-                    let browse_shader =
-                        shader_cfg.enabled && shader_cfg.show_on_browse_pages && blurred_frames.is_some();
-                    let trans_ms = shader_cfg.transition_duration_ms.clamp(150, 2500) as u64;
-                    let pulse_mult = if shader_cfg.audio_reactive {
-                        1.0 + beat_pulse * (shader_cfg.scale_boost_pct / 100.0)
-                    } else {
-                        1.0
-                    };
-                    let dim_alpha = if shader_cfg.dim_bright_artwork && cover_luminance > 0.50 {
-                        let excess = ((cover_luminance - 0.50) / 0.50).clamp(0.0, 1.0);
-                        (excess * shader_cfg.dim_strength).clamp(0.0, 0.75)
-                    } else {
-                        0.0
-                    };
-
-                    let bg_layer = div()
-                        .id("shader-backdrop-layer")
-                        .absolute()
-                        .inset_0()
-                        .overflow_hidden()
-                        .when(active_expanded_tab.is_some(), |layer| {
-                            layer.bg(linear_gradient(
-                                angle_deg,
-                                linear_color_stop(primary_c, 0.0),
-                                linear_color_stop(secondary_c, 1.0),
-                            ))
-                        })
-                        .when(shader_cfg.enabled, |layer| {
-                            layer.when_some(blurred_frames, |layer, frames| {
-                                let total = frames.frame_count().max(1);
-                                let frame_idx =
-                                    ((angle_deg / 360.0) * (total as f32)).floor().max(0.0)
-                                        as usize
-                                        % total;
-                                let shader_opacity = shader_cfg.opacity.clamp(0.05, 1.0);
-                                layer.child(
-                                    canvas(
-                                        |_, _, _| {},
-                                        move |bounds, _, window, _| {
-                                            // Oversize past viewport bounds so rotated and beat-pulsed edges never flicker.
-                                            let side = bounds.size.width.max(bounds.size.height)
-                                                * 1.08
-                                                * pulse_mult;
-                                            let center = bounds.center();
-                                            let cover_bounds = Bounds {
-                                                origin: point(
-                                                    center.x - side * 0.5,
-                                                    center.y - side * 0.5,
-                                                ),
-                                                size: gpui::size(side, side),
-                                            };
-                                            let _ = window.paint_image(
-                                                cover_bounds,
-                                                Corners::default(),
-                                                frames.clone(),
-                                                frame_idx,
-                                                false,
-                                            );
-                                        },
-                                    )
-                                    .size_full()
-                                    .absolute()
-                                    .inset_0()
-                                    .opacity(shader_opacity)
-                                    .with_animation(
-                                        SharedString::from(format!(
-                                            "shader-track-fade-{shader_transition_gen}"
-                                        )),
-                                        Animation::new(Duration::from_millis(trans_ms))
-                                            .with_easing(ease_out_quint()),
-                                        move |anim_el, delta| {
-                                            anim_el.opacity(shader_opacity * delta)
-                                        },
-                                    ),
-                                )
-                            })
-                        })
-                        .when(dim_alpha > 0.01, |layer| {
-                            layer.child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .bg(hsla(0.0, 0.0, 0.0, dim_alpha)),
-                            )
-                        });
-                    let bg_el: AnyElement = if !browse_shader && active_expanded_tab.is_some() {
-                        bg_layer
-                            .with_animation(
-                                SharedString::from(format!("expanded-bg-fade-{exp_gen}")),
-                                Animation::new(Duration::from_millis(280))
-                                    .with_easing(ease_out_quint()),
-                                move |anim_el, delta| {
-                                    let alpha = if opening_exp { delta } else { 1.0 - delta };
-                                    anim_el.opacity(alpha)
-                                },
-                            )
-                            .into_any_element()
-                    } else {
-                        bg_layer.into_any_element()
-                    };
-                    el.child(bg_el)
-                },
-            )
+            .when(active_expanded_tab.is_some() || browse_shader, |el| {
+                let bg_opacity = if browse_shader { 1.0 } else { exp_t };
+                el.child(render_expanded_backdrop_layer(
+                    "shader-backdrop-layer".into(),
+                    "shader-track",
+                    active_expanded_tab.is_some(),
+                    false,
+                    primary_c,
+                    secondary_c,
+                    angle_deg,
+                    &blurred_frames,
+                    &prev_blurred_frames,
+                    shader_cfg,
+                    shader_transition_gen,
+                    pulse_mult,
+                    dim_alpha,
+                    bg_opacity,
+                ))
+            })
             .child(
                 div()
                     .relative()
@@ -745,19 +788,12 @@ impl Render for EchoApp {
                             &self.state,
                             &self.search_input,
                             self.settings_open,
-                            self.prev_nav_idx,
-                            self.nav_anim_gen,
-                            self.search_closing,
-                            self.search_anim_gen,
+                            bar_frosted_opacity,
                             move |cx| {
                                 settings_toggle_handle.update(cx, |this, cx| {
-                                    this.active_menu = None;
-                                    this.settings_open = !this.settings_open;
-                                    if this.settings_open {
-                                        this.settings_anim_gen =
-                                            this.settings_anim_gen.wrapping_add(1);
-                                    }
-                                    cx.notify();
+                                    this.close_menu(cx);
+                                    let next = !this.settings_open;
+                                    this.set_settings_open(next, cx);
                                 });
                             },
                             window,
@@ -801,40 +837,38 @@ impl Render for EchoApp {
                                         .when(has_current_track, |row| {
                                             let st_retry = self.state.clone();
                                             let dh = copy_handle.clone();
-                                            row.child(
-                                                div()
-                                                    .id("retry-error-banner")
-                                                    .px(s(10.0, scale))
-                                                    .py(s(4.0, scale))
-                                                    .rounded(s(12.0, scale))
-                                                    .bg(theme::active_pill())
-                                                    .hover(|s_el| {
-                                                        s_el.bg(theme::glass_surface_hover())
-                                                    })
-                                                    .cursor_pointer()
-                                                    .text_size(s(12.0, scale))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(theme::text_primary())
-                                                    .on_click(move |_, _, cx| {
-                                                        dh.update(cx, |this, _| {
-                                                            this.error_details_open = false;
-                                                            this.copied_error = None;
-                                                        });
-                                                        st_retry.update(cx, |s, cx| {
-                                                            s.retry_current_track(cx)
-                                                        });
-                                                    })
-                                                    .child("Retry"),
-                                            )
+                                            let btn = div()
+                                                .id("retry-error-banner")
+                                                .px(s(10.0, scale))
+                                                .py(s(4.0, scale))
+                                                .rounded(s(12.0, scale))
+                                                .cursor_pointer()
+                                                .text_size(s(12.0, scale))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::text_primary())
+                                                .on_click(move |_, _, cx| {
+                                                    dh.update(cx, |this, _| {
+                                                        this.error_details_open = false;
+                                                        this.copied_error = None;
+                                                    });
+                                                    st_retry.update(cx, |s, cx| {
+                                                        s.retry_current_track(cx)
+                                                    });
+                                                })
+                                                .child("Retry");
+                                            row.child(theme::apply_smooth_hover(
+                                                btn,
+                                                "retry-error-banner",
+                                                theme::active_pill(),
+                                                theme::glass_surface_hover(),
+                                            ))
                                         })
-                                        .child(
-                                            div()
+                                        .child({
+                                            let btn = div()
                                                 .id("view-error-banner")
                                                 .px(s(10.0, scale))
                                                 .py(s(4.0, scale))
                                                 .rounded(s(12.0, scale))
-                                                .bg(theme::glass_surface())
-                                                .hover(|s_el| s_el.bg(theme::active_pill()))
                                                 .cursor_pointer()
                                                 .text_size(s(12.0, scale))
                                                 .text_color(theme::text_primary())
@@ -845,33 +879,41 @@ impl Render for EchoApp {
                                                         cx.notify();
                                                     });
                                                 })
-                                                .child("View error"),
-                                        )
-                                        .child(
-                                            div()
+                                                .child("View error");
+                                            theme::apply_smooth_hover(
+                                                btn,
+                                                "view-error-banner",
+                                                theme::glass_surface(),
+                                                theme::active_pill(),
+                                            )
+                                        })
+                                        .child({
+                                            let state = self.state.clone();
+                                            let btn = div()
                                                 .id("dismiss-error-banner")
                                                 .px(s(10.0, scale))
                                                 .py(s(4.0, scale))
                                                 .rounded(s(12.0, scale))
-                                                .bg(theme::glass_surface())
-                                                .hover(|s_el| s_el.bg(theme::active_pill()))
                                                 .cursor_pointer()
                                                 .text_size(s(12.0, scale))
                                                 .text_color(theme::text_primary())
-                                                .on_click({
-                                                    let state = self.state.clone();
-                                                    move |_, _, cx| {
-                                                        dismiss_handle.update(cx, |this, _| {
-                                                            this.copied_error = None;
-                                                            this.error_details_open = false;
-                                                        });
-                                                        state.update(cx, |s, cx| {
-                                                            s.dismiss_error(cx)
-                                                        });
-                                                    }
+                                                .on_click(move |_, _, cx| {
+                                                    dismiss_handle.update(cx, |this, _| {
+                                                        this.copied_error = None;
+                                                        this.error_details_open = false;
+                                                    });
+                                                    state.update(cx, |s, cx| {
+                                                        s.dismiss_error(cx)
+                                                    });
                                                 })
-                                                .child("Dismiss"),
-                                        ),
+                                                .child("Dismiss");
+                                            theme::apply_smooth_hover(
+                                                btn,
+                                                "dismiss-error-banner",
+                                                theme::glass_surface(),
+                                                theme::active_pill(),
+                                            )
+                                        }),
                                 ),
                         )
                     })
@@ -881,58 +923,61 @@ impl Render for EchoApp {
                             .w_full()
                             .relative()
                             .overflow_hidden()
-                            .when(!is_expanded || self.closing_expanded_tab.is_some(), |el| {
+                            .when(show_dashboard, |el| {
+                                let dash_opacity =
+                                    (route_t * (1.0 - 0.35 * exp_t)).clamp(0.0, 1.0);
                                 el.child(
                                     div()
-                                        .id(SharedString::from(format!(
-                                            "dash-route-{route_anim_gen}"
-                                        )))
+                                        .id("dash-route-container")
                                         .relative()
                                         .size_full()
                                         .flex()
                                         .flex_col()
-                                        .child(dashboard_view)
-                                        .with_animation(
-                                            SharedString::from(format!(
-                                                "dash-route-anim-{route_anim_gen}"
-                                            )),
-                                            Animation::new(Duration::from_millis(220))
-                                                .with_easing(ease_out_quint()),
-                                            move |anim_el, delta| {
-                                                if route_anim_gen == 0 {
-                                                    anim_el
-                                                } else {
-                                                    anim_el
-                                                        .top(px(12.0 * (1.0 - delta)))
-                                                        .opacity(0.25 + 0.75 * delta)
-                                                }
-                                            },
-                                        ),
+                                        .top(px(18.0 * (1.0 - route_t)))
+                                        .opacity(dash_opacity)
+                                        .child(dashboard_view),
                                 )
                             })
                             .when_some(expanded_view, |el, exp| {
+                                let top_offset = sheet_travel_h * (1.0 - exp_t);
                                 let sheet = div()
                                     .id("expanded-slide-sheet")
                                     .absolute()
                                     .left_0()
                                     .right_0()
+                                    .top(px(top_offset))
                                     .h_full()
+                                    .overflow_hidden()
                                     .flex()
                                     .flex_col()
-                                    .child(exp)
-                                    .with_animation(
-                                        SharedString::from(format!("expanded-slide-{exp_gen}")),
-                                        Animation::new(Duration::from_millis(280))
-                                            .with_easing(ease_out_quint()),
-                                        move |anim_el, delta| {
-                                            let top_offset = if opening_exp {
-                                                vp_h * (1.0 - delta)
-                                            } else {
-                                                vp_h * delta
-                                            };
-                                            anim_el.top(px(top_offset))
-                                        },
-                                    );
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .top(px(-nav_h_px))
+                                            .w(px(vp_w))
+                                            .h(px(vp_h))
+                                            .child(render_expanded_backdrop_layer(
+                                                "expanded-sheet-backdrop".into(),
+                                                "sheet-shader-track",
+                                                true,
+                                                true,
+                                                primary_c,
+                                                secondary_c,
+                                                angle_deg,
+                                                &blurred_frames,
+                                                &prev_blurred_frames,
+                                                shader_cfg,
+                                                shader_transition_gen,
+                                                pulse_mult,
+                                                dim_alpha,
+                                                1.0,
+                                            )),
+                                    )
+                                    .when(exp_t < 0.995, |s_el| {
+                                        s_el.border_t_1().border_color(theme::glass_rim_border())
+                                    })
+                                    .child(exp);
                                 el.child(sheet)
                             }),
                     )
@@ -940,12 +985,15 @@ impl Render for EchoApp {
                         col.child(render_playback_bar(
                             &self.state,
                             &mut self.playback_bar,
+                            bar_frosted_opacity,
                             move |cx| {
                                 volume_toggle_handle.update(cx, |this, cx| {
-                                    this.playback_bar.volume_popover_open =
-                                        !this.playback_bar.volume_popover_open;
-                                    this.playback_bar.volume_anim_gen =
-                                        this.playback_bar.volume_anim_gen.wrapping_add(1);
+                                    this.toggle_volume_popover(cx);
+                                });
+                            },
+                            move |cx| {
+                                volume_adjust_handle.update(cx, |this, cx| {
+                                    this.trigger_volume_tip(cx);
                                     cx.notify();
                                 });
                             },
@@ -962,7 +1010,126 @@ impl Render for EchoApp {
             .when_some(context_menu_overlay, |el, menu| el.child(menu))
             .when_some(settings_overlay, |el, modal| el.child(modal))
             .when_some(error_details_overlay, |el, modal| el.child(modal))
+            .map(|el| {
+                motion::schedule_if_active(window);
+                el
+            })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_expanded_backdrop_layer(
+    id: SharedString,
+    track_wrap_prefix: &'static str,
+    with_gradient: bool,
+    with_solid_base: bool,
+    primary_c: Hsla,
+    secondary_c: Hsla,
+    angle_deg: f32,
+    blurred_frames: &Option<Arc<RenderImage>>,
+    prev_blurred_frames: &Option<Arc<RenderImage>>,
+    shader_cfg: ShaderSettings,
+    shader_transition_gen: u64,
+    pulse_mult: f32,
+    dim_alpha: f32,
+    opacity: f32,
+) -> AnyElement {
+    let trans_ms = shader_cfg.transition_duration_ms.clamp(150, 2500) as u64;
+    let mut layer = div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .overflow_hidden()
+        .when(with_solid_base, |el| el.bg(rgba(0x161124FF)));
+
+    if with_gradient {
+        layer = layer.child(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(linear_gradient(
+                    angle_deg,
+                    linear_color_stop(primary_c, 0.0),
+                    linear_color_stop(secondary_c, 1.0),
+                )),
+        );
+    }
+
+    layer = layer
+        .when(shader_cfg.enabled, |layer| {
+            let shader_opacity = shader_cfg.opacity.clamp(0.05, 1.0);
+            layer
+                .when_some(prev_blurred_frames.clone(), |layer, prev| {
+                    layer.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .opacity(shader_opacity)
+                            .child(render_shader_canvas(prev, angle_deg, pulse_mult)),
+                    )
+                })
+                .when_some(blurred_frames.clone(), |layer, frames| {
+                    layer.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "{track_wrap_prefix}-wrap-{shader_transition_gen}"
+                            )))
+                            .absolute()
+                            .inset_0()
+                            .opacity(shader_opacity)
+                            .child(render_shader_canvas(frames, angle_deg, pulse_mult))
+                            .with_animation(
+                                SharedString::from(format!(
+                                    "{track_wrap_prefix}-fade-{shader_transition_gen}"
+                                )),
+                                Animation::new(Duration::from_millis(trans_ms))
+                                    .with_easing(ease_out_quint()),
+                                move |anim_el, delta| anim_el.opacity(shader_opacity * delta),
+                            ),
+                    )
+                })
+        })
+        .when(dim_alpha > 0.01, |layer| {
+            layer.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(hsla(0.0, 0.0, 0.0, dim_alpha)),
+            )
+        });
+
+    if opacity < 0.999 {
+        layer.opacity(opacity.clamp(0.0, 1.0)).into_any_element()
+    } else {
+        layer.into_any_element()
+    }
+}
+
+fn render_shader_canvas(frames: Arc<RenderImage>, angle_deg: f32, pulse_mult: f32) -> AnyElement {
+    let total = frames.frame_count().max(1);
+    let frame_idx =
+        ((angle_deg / 360.0) * (total as f32)).floor().max(0.0) as usize % total;
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            // Oversize past viewport bounds so rotated and beat-pulsed edges never flicker.
+            let side = bounds.size.width.max(bounds.size.height) * 1.08 * pulse_mult;
+            let center = bounds.center();
+            let cover_bounds = Bounds {
+                origin: point(center.x - side * 0.5, center.y - side * 0.5),
+                size: gpui::size(side, side),
+            };
+            let _ = window.paint_image(
+                cover_bounds,
+                Corners::default(),
+                frames.clone(),
+                frame_idx,
+                false,
+            );
+        },
+    )
+    .size_full()
+    .into_any_element()
 }
 
 pub fn summarize_error(raw: &str) -> &'static str {
@@ -992,6 +1159,7 @@ fn render_error_details_modal(
     has_current_track: bool,
     state_entity: &Entity<EchoState>,
     view_handle: &Entity<EchoApp>,
+    open_t: f32,
     scale: f32,
 ) -> AnyElement {
     let vh_backdrop = view_handle.clone();
@@ -1006,7 +1174,7 @@ fn render_error_details_modal(
         .occlude()
         .absolute()
         .inset_0()
-        .bg(rgba(0x09061299))
+        .bg(motion::scale_alpha(rgba(0x09061299), open_t))
         .flex()
         .items_center()
         .justify_center()
@@ -1021,6 +1189,9 @@ fn render_error_details_modal(
             div()
                 .id("error-details-card")
                 .occlude()
+                .relative()
+                .top(px(14.0 * (1.0 - open_t)))
+                .opacity(open_t)
                 .w(s(480.0, scale))
                 .max_w(s(560.0, scale))
                 .p(s(20.0, scale))
@@ -1107,60 +1278,121 @@ fn render_error_details_modal(
         .into_any_element()
 }
 
-fn render_toast_banner(message: String, anim_gen: u64, scale: f32) -> AnyElement {
-    let base_right = sf(33.0, scale);
+#[allow(clippy::too_many_arguments)]
+fn render_toast_banner(
+    message: String,
+    anim_gen: u64,
+    open_t: f32,
+    palette: AmbientPalette,
+    angle_deg: f32,
+    scale: f32,
+    vp_w: f32,
+    vp_h: f32,
+) -> AnyElement {
+    let base_right = if vp_w < 680.0 {
+        12.0
+    } else {
+        sf(33.0, scale)
+    };
+    let top_y = if vp_h < 620.0 {
+        sf(64.0, scale)
+    } else {
+        sf(78.0, scale)
+    };
+    let max_w = (vp_w - 24.0).clamp(220.0, sf(380.0, scale));
+    let corner_r = s(12.0, scale);
+
     div()
         .id("echo-toast")
         .occlude()
         .absolute()
-        .top(s(78.0, scale))
-        .right(px(base_right))
-        .px(s(16.0, scale))
-        .py(s(10.0, scale))
-        .rounded(s(12.0, scale))
-        .bg(theme::popover_bg())
+        .top(px(top_y))
+        .right(px(base_right - 24.0 * (1.0 - open_t)))
+        .opacity(open_t)
+        .max_w(px(max_w))
+        .rounded(corner_r)
+        .overflow_hidden()
         .border_1()
         .border_color(theme::glass_rim_border())
         .shadow(vec![theme::glass_shadow(scale)])
         .flex()
-        .flex_row()
-        .items_center()
-        .gap(s(10.0, scale))
+        .flex_col()
+        .child(theme::floating_glass_layers(palette, angle_deg, corner_r))
         .child(
             div()
-                .flex_none()
-                .size(s(8.0, scale))
-                .rounded(s(4.0, scale))
-                .bg(theme::accent_seeker()),
+                .relative()
+                .w_full()
+                .px(s(14.0, scale))
+                .py(s(10.0, scale))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(s(10.0, scale))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(s(22.0, scale))
+                        .rounded(s(11.0, scale))
+                        .bg(theme::active_pill())
+                        .border_1()
+                        .border_color(theme::glass_rim_border())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .path("icons/check.svg")
+                                .size(s(13.0, scale))
+                                .text_color(theme::text_primary()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(s(13.0, scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_primary())
+                        .child(message),
+                ),
         )
         .child(
             div()
-                .text_size(s(13.0, scale))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::text_primary())
-                .child(message),
-        )
-        .with_animation(
-            SharedString::from(format!("toast-slide-{anim_gen}")),
-            Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
-            move |el, delta| {
-                el.right(px(base_right - 22.0 * (1.0 - delta)))
-                    .opacity(delta)
-            },
+                .relative()
+                .w_full()
+                .h(s(3.0, scale))
+                .bg(theme::scroll_track())
+                .child(
+                    div()
+                        .h_full()
+                        .bg(theme::accent_seeker())
+                        .with_animation(
+                            SharedString::from(format!("toast-timer-{anim_gen}")),
+                            Animation::new(Duration::from_millis(TOAST_DURATION_MS)),
+                            move |el, delta| el.w(relative((1.0 - delta).clamp(0.0, 1.0))),
+                        ),
+                ),
         )
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_live_search_dropdown(
     state_entity: &Entity<EchoState>,
     root_focus: &FocusHandle,
     view_handle: &Entity<EchoApp>,
-    anim_gen: u64,
+    open_t: f32,
+    palette: AmbientPalette,
+    angle_deg: f32,
     scale: f32,
+    vp_w: f32,
+    vp_h: f32,
+    on_open_menu: OpenContextMenuFn,
     cx: &App,
 ) -> AnyElement {
     let state = state_entity.read(cx);
     let query = state.live_search_query.clone();
+    let show_history = query.chars().count() < 2;
 
     enum LiveHit {
         Song(crate::models::Track),
@@ -1168,166 +1400,480 @@ fn render_live_search_dropdown(
         Artist(crate::models::ArtistItem),
     }
 
-    let body: AnyElement = match &state.live_search_results {
-        LoadState::Idle => div().into_any_element(),
-        LoadState::Loading => div()
-            .px(s(14.0, scale))
-            .py(s(14.0, scale))
-            .text_size(s(13.0, scale))
-            .text_color(theme::text_secondary())
-            .child("Searching...")
-            .into_any_element(),
-        LoadState::Error(msg) => div()
-            .px(s(14.0, scale))
-            .py(s(12.0, scale))
-            .text_size(s(13.0, scale))
-            .text_color(theme::error_border())
-            .child(msg.clone())
-            .into_any_element(),
-        LoadState::Loaded(res) => {
-            let mut hits: Vec<LiveHit> = Vec::new();
-            let mut used_songs = 0usize;
-            for t in res.songs.iter().take(2) {
-                hits.push(LiveHit::Song(t.clone()));
-                used_songs += 1;
-            }
-            if let Some(alb) = res.albums.iter().find(|a| !a.is_playlist) {
-                hits.push(LiveHit::Album(alb.clone()));
-            }
-            if let Some(pl) = res.albums.iter().find(|a| a.is_playlist) {
-                hits.push(LiveHit::Album(pl.clone()));
-            }
-            if let Some(artist) = res.artists.first() {
-                hits.push(LiveHit::Artist(artist.clone()));
-            }
-            for t in res.songs.iter().skip(used_songs) {
-                if hits.len() >= 6 {
-                    break;
-                }
-                hits.push(LiveHit::Song(t.clone()));
-            }
-
-            if hits.is_empty() {
-                div()
-                    .px(s(14.0, scale))
-                    .py(s(14.0, scale))
-                    .text_size(s(13.0, scale))
-                    .text_color(theme::text_secondary())
-                    .child(format!("No quick matches for \"{query}\"."))
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(s(4.0, scale))
-                    .p(s(8.0, scale))
-                    .children(hits.into_iter().enumerate().map(|(row_idx, hit)| {
-                        let (title, subtitle, thumb_url) = match &hit {
-                            LiveHit::Song(t) => (
-                                t.title.clone(),
-                                format!("{}  Song", t.artist),
-                                t.thumbnail_url.clone(),
-                            ),
-                            LiveHit::Album(a) => (
-                                a.title.clone(),
-                                format!(
-                                    "{}  {}",
-                                    a.subtitle,
-                                    if a.is_playlist { "Playlist" } else { "Album" }
-                                ),
-                                a.thumbnail_url.clone(),
-                            ),
-                            LiveHit::Artist(a) => {
-                                (a.name.clone(), "Artist".to_string(), a.thumbnail_url.clone())
-                            }
-                        };
-                        let key_id = match &hit {
-                            LiveHit::Song(t) => format!("live-hit-{row_idx}-{}", t.id),
-                            LiveHit::Album(a) => format!("live-hit-{row_idx}-{}", a.id),
-                            LiveHit::Artist(a) => format!("live-hit-{row_idx}-{}", a.id),
-                        };
-                        let cover = thumb_url.as_deref().and_then(|u| state.get_image(u));
-                        let state_click = state_entity.clone();
-                        let view_click = view_handle.clone();
-                        let focus_click = root_focus.clone();
-
-                        div()
-                            .id(SharedString::from(key_id))
-                            .px(s(10.0, scale))
-                            .py(s(8.0, scale))
-                            .rounded(s(8.0, scale))
-                            .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
-                            .cursor_pointer()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(s(10.0, scale))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                view_click.update(cx, |this, _| {
-                                    this.live_search_dismissed = true;
+    let body: AnyElement = if show_history {
+        let history: Vec<String> = state.search_history.iter().take(6).cloned().collect();
+        if history.is_empty() {
+            div()
+                .px(s(14.0, scale))
+                .py(s(14.0, scale))
+                .text_size(s(13.0, scale))
+                .text_color(theme::text_secondary())
+                .child("Type to search songs, albums, and artists.")
+                .into_any_element()
+        } else {
+            let state_clear = state_entity.clone();
+            div()
+                .flex()
+                .flex_col()
+                .gap(s(4.0, scale))
+                .p(s(8.0, scale))
+                .child(
+                    div()
+                        .px(s(8.0, scale))
+                        .py(s(4.0, scale))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(s(11.0, scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_muted())
+                                .child("Recent Searches"),
+                        )
+                        .child({
+                            let btn = div()
+                                .id("live-history-clear")
+                                .px(s(8.0, scale))
+                                .py(s(2.0, scale))
+                                .rounded(s(8.0, scale))
+                                .cursor_pointer()
+                                .text_size(s(11.0, scale))
+                                .text_color(theme::text_secondary())
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    state_clear.update(cx, |s, cx| s.clear_search_history(cx));
+                                })
+                                .child("Clear");
+                            theme::apply_smooth_hover(
+                                btn,
+                                "live-history-clear",
+                                theme::transparent(),
+                                theme::glass_surface_hover(),
+                            )
+                        }),
+                )
+                .children(history.into_iter().enumerate().map(|(row_idx, item_q)| {
+                    let item_click = item_q.clone();
+                    let item_remove = item_q.clone();
+                    let view_click = view_handle.clone();
+                    let state_click = state_entity.clone();
+                    let focus_click = root_focus.clone();
+                    let state_remove = state_entity.clone();
+                    let row_id = format!("live-history-row-{row_idx}");
+                    let row = div()
+                        .id(SharedString::from(row_id.clone()))
+                        .px(s(10.0, scale))
+                        .py(s(8.0, scale))
+                        .rounded(s(8.0, scale))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(s(10.0, scale))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let q_for_input = item_click.clone();
+                            view_click.update(cx, |this, cx| {
+                                this.live_search_dismissed = true;
+                                this.search_input.update(cx, |inp, cx| {
+                                    inp.set_text(q_for_input, cx);
                                 });
-                                match &hit {
-                                    LiveHit::Song(track) => {
-                                        let single = track.clone();
-                                        state_click.update(cx, |s, cx| {
-                                            s.play_track_with_radio(single, cx);
-                                        });
-                                    }
-                                    LiveHit::Album(album) => {
-                                        let alb = album.clone();
-                                        state_click.update(cx, |s, cx| s.open_collection(alb, cx));
-                                    }
-                                    LiveHit::Artist(artist) => {
-                                        let art = artist.clone();
-                                        state_click.update(cx, |s, cx| s.open_artist(art, cx));
-                                    }
-                                }
-                                focus_click.focus(window);
-                            })
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .size(s(38.0, scale))
-                                    .rounded(s(6.0, scale))
-                                    .bg(theme::glass_surface())
-                                    .overflow_hidden()
-                                    .when_some(cover, |el, render_img| {
-                                        el.child(
-                                            img(render_img)
-                                                .size_full()
-                                                .object_fit(ObjectFit::Cover),
-                                        )
-                                    }),
+                            });
+                            let q_submit = item_click.clone();
+                            state_click.update(cx, |s, cx| s.submit_search(q_submit, cx));
+                            focus_click.focus(window);
+                        });
+                    theme::with_smooth_hover(
+                        row,
+                        row_id,
+                        theme::glass_surface_hover(),
+                        s(8.0, scale),
+                    )
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(s(26.0, scale))
+                                .rounded(s(13.0, scale))
+                                .bg(theme::glass_surface())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    svg()
+                                        .path("icons/search.svg")
+                                        .size(s(13.0, scale))
+                                        .text_color(theme::text_secondary()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(s(13.0, scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .truncate()
+                                .child(item_q),
+                        )
+                        .child({
+                            let del_id = format!("live-history-del-{row_idx}");
+                            let btn = div()
+                                .id(SharedString::from(del_id.clone()))
+                                .flex_none()
+                                .size(s(24.0, scale))
+                                .rounded(s(12.0, scale))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_size(s(11.0, scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_muted())
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let q_del = item_remove.clone();
+                                    state_remove.update(cx, |s, cx| {
+                                        s.remove_search_history(&q_del, cx);
+                                    });
+                                })
+                                .child("x");
+                            theme::apply_smooth_hover(
+                                btn,
+                                del_id,
+                                theme::transparent(),
+                                theme::active_pill(),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(0.0))
-                                    .child(
-                                        div()
-                                            .text_size(s(14.0, scale))
-                                            .line_height(relative(1.15))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::text_primary())
-                                            .truncate()
-                                            .child(title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(s(12.0, scale))
-                                            .line_height(relative(1.15))
-                                            .text_color(theme::text_secondary())
-                                            .truncate()
-                                            .child(subtitle),
+                        })
+                }))
+                .into_any_element()
+        }
+    } else {
+        match &state.live_search_results {
+            LoadState::Idle => div().into_any_element(),
+            LoadState::Loading => div()
+                .px(s(14.0, scale))
+                .py(s(14.0, scale))
+                .text_size(s(13.0, scale))
+                .text_color(theme::text_secondary())
+                .child("Searching...")
+                .into_any_element(),
+            LoadState::Error(msg) => div()
+                .px(s(14.0, scale))
+                .py(s(12.0, scale))
+                .text_size(s(13.0, scale))
+                .text_color(theme::error_border())
+                .child(msg.clone())
+                .into_any_element(),
+            LoadState::Loaded(res) => {
+                let mut hits: Vec<LiveHit> = Vec::new();
+                let mut used_songs = 0usize;
+                for t in res.songs.iter().take(2) {
+                    hits.push(LiveHit::Song(t.clone()));
+                    used_songs += 1;
+                }
+                if let Some(alb) = res.albums.iter().find(|a| !a.is_playlist) {
+                    hits.push(LiveHit::Album(alb.clone()));
+                }
+                if let Some(pl) = res.albums.iter().find(|a| a.is_playlist) {
+                    hits.push(LiveHit::Album(pl.clone()));
+                }
+                if let Some(artist) = res.artists.first() {
+                    hits.push(LiveHit::Artist(artist.clone()));
+                }
+                for t in res.songs.iter().skip(used_songs) {
+                    if hits.len() >= 6 {
+                        break;
+                    }
+                    hits.push(LiveHit::Song(t.clone()));
+                }
+
+                if hits.is_empty() {
+                    div()
+                        .px(s(14.0, scale))
+                        .py(s(14.0, scale))
+                        .text_size(s(13.0, scale))
+                        .text_color(theme::text_secondary())
+                        .child(format!("No quick matches for \"{query}\"."))
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(s(4.0, scale))
+                        .p(s(8.0, scale))
+                        .children(hits.into_iter().enumerate().map(|(row_idx, hit)| {
+                            let (title, subtitle, thumb_url) = match &hit {
+                                LiveHit::Song(t) => (
+                                    t.title.clone(),
+                                    format!("{}  Song", t.artist),
+                                    t.thumbnail_url.clone(),
+                                ),
+                                LiveHit::Album(a) => (
+                                    a.title.clone(),
+                                    format!(
+                                        "{}  {}",
+                                        a.subtitle,
+                                        if a.is_playlist { "Playlist" } else { "Album" }
                                     ),
+                                    a.thumbnail_url.clone(),
+                                ),
+                                LiveHit::Artist(a) => {
+                                    (a.name.clone(), "Artist".to_string(), a.thumbnail_url.clone())
+                                }
+                            };
+                            let key_id = match &hit {
+                                LiveHit::Song(t) => format!("live-hit-{row_idx}-{}", t.id),
+                                LiveHit::Album(a) => format!("live-hit-{row_idx}-{}", a.id),
+                                LiveHit::Artist(a) => format!("live-hit-{row_idx}-{}", a.id),
+                            };
+                            let cover = thumb_url.as_deref().and_then(|u| state.get_image(u));
+                            let state_click = state_entity.clone();
+                            let state_menu = state_entity.clone();
+                            let view_click = view_handle.clone();
+                            let focus_click = root_focus.clone();
+                            let menu_cb = on_open_menu.clone();
+                            let menu_title = title.clone();
+                            let query_for_hit = query.clone();
+                            let hit_for_click = match &hit {
+                                LiveHit::Song(t) => LiveHit::Song(t.clone()),
+                                LiveHit::Album(a) => LiveHit::Album(a.clone()),
+                                LiveHit::Artist(a) => LiveHit::Artist(a.clone()),
+                            };
+                            let is_track_saved = match &hit {
+                                LiveHit::Song(t) => state.saved_track_ids.contains(&t.id),
+                                _ => false,
+                            };
+                            let is_album_saved = match &hit {
+                                LiveHit::Album(a) => state.saved_album_ids.contains(&a.id),
+                                _ => false,
+                            };
+
+                            let open_hit_menu: Rc<dyn Fn(Point<Pixels>, &mut App) + 'static> =
+                                Rc::new(move |position, cx| {
+                                    let mut items = Vec::new();
+                                    match &hit {
+                                        LiveHit::Song(track) => {
+                                            let st_q = state_menu.clone();
+                                            let tr_q = track.clone();
+                                            items.push(ContextMenuItem {
+                                                label: "Add to Queue".into(),
+                                                on_click: Box::new(move |cx| {
+                                                    st_q.update(cx, |s, cx| {
+                                                        s.enqueue_track(tr_q.clone(), cx);
+                                                    });
+                                                }),
+                                            });
+                                            let st_s = state_menu.clone();
+                                            let tr_s = track.clone();
+                                            items.push(ContextMenuItem {
+                                                label: if is_track_saved {
+                                                    "Remove from Saved".into()
+                                                } else {
+                                                    "Save Song".into()
+                                                },
+                                                on_click: Box::new(move |cx| {
+                                                    st_s.update(cx, |s, cx| {
+                                                        s.toggle_save_track(tr_s.clone(), cx);
+                                                    });
+                                                }),
+                                            });
+                                        }
+                                        LiveHit::Album(album) => {
+                                            let st_p = state_menu.clone();
+                                            let alb_p = album.clone();
+                                            items.push(ContextMenuItem {
+                                                label: "Play".into(),
+                                                on_click: Box::new(move |cx| {
+                                                    st_p.update(cx, |s, cx| {
+                                                        s.play_collection(alb_p.clone(), cx);
+                                                    });
+                                                }),
+                                            });
+                                            let st_q = state_menu.clone();
+                                            let alb_q = album.clone();
+                                            items.push(ContextMenuItem {
+                                                label: "Add to Queue".into(),
+                                                on_click: Box::new(move |cx| {
+                                                    st_q.update(cx, |s, cx| {
+                                                        s.enqueue_collection(alb_q.clone(), cx);
+                                                    });
+                                                }),
+                                            });
+                                            let st_s = state_menu.clone();
+                                            let alb_s = album.clone();
+                                            items.push(ContextMenuItem {
+                                                label: if is_album_saved {
+                                                    "Remove from Saved".into()
+                                                } else if album.is_playlist {
+                                                    "Save Playlist".into()
+                                                } else {
+                                                    "Save Album".into()
+                                                },
+                                                on_click: Box::new(move |cx| {
+                                                    st_s.update(cx, |s, cx| {
+                                                        s.toggle_save_album(alb_s.clone(), cx);
+                                                    });
+                                                }),
+                                            });
+                                        }
+                                        LiveHit::Artist(artist) => {
+                                            let st_a = state_menu.clone();
+                                            let art_a = artist.clone();
+                                            items.push(ContextMenuItem {
+                                                label: "Open Artist".into(),
+                                                on_click: Box::new(move |cx| {
+                                                    st_a.update(cx, |s, cx| {
+                                                        s.open_artist(art_a.clone(), cx);
+                                                    });
+                                                }),
+                                            });
+                                        }
+                                    }
+                                    menu_cb(
+                                        ContextMenuRequest {
+                                            title: menu_title.clone(),
+                                            position,
+                                            items,
+                                        },
+                                        cx,
+                                    );
+                                });
+                            let open_hit_menu_row = open_hit_menu.clone();
+
+                            let row = div()
+                                .id(SharedString::from(key_id.clone()))
+                                .px(s(10.0, scale))
+                                .py(s(8.0, scale))
+                                .rounded(s(8.0, scale))
+                                .cursor_pointer()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(s(10.0, scale))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                                    cx.stop_propagation();
+                                    open_hit_menu_row(event.position, cx);
+                                })
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    view_click.update(cx, |this, _| {
+                                        this.live_search_dismissed = true;
+                                    });
+                                    let q_rec = query_for_hit.clone();
+                                    match &hit_for_click {
+                                        LiveHit::Song(track) => {
+                                            let single = track.clone();
+                                            state_click.update(cx, |s, cx| {
+                                                s.record_search_history(&q_rec);
+                                                s.play_track_with_radio(single, cx);
+                                            });
+                                        }
+                                        LiveHit::Album(album) => {
+                                            let alb = album.clone();
+                                            state_click.update(cx, |s, cx| {
+                                                s.record_search_history(&q_rec);
+                                                s.open_collection(alb, cx);
+                                            });
+                                        }
+                                        LiveHit::Artist(artist) => {
+                                            let art = artist.clone();
+                                            state_click.update(cx, |s, cx| {
+                                                s.record_search_history(&q_rec);
+                                                s.open_artist(art, cx);
+                                            });
+                                        }
+                                    }
+                                    focus_click.focus(window);
+                                });
+                            theme::with_smooth_hover(
+                                row,
+                                key_id,
+                                theme::glass_surface_hover(),
+                                s(8.0, scale),
                             )
-                    }))
-                    .into_any_element()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .size(s(38.0, scale))
+                                        .rounded(s(6.0, scale))
+                                        .bg(theme::glass_surface())
+                                        .overflow_hidden()
+                                        .when_some(cover, |el, render_img| {
+                                            el.child(
+                                                img(render_img)
+                                                    .size_full()
+                                                    .object_fit(ObjectFit::Cover),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(0.0))
+                                        .child(
+                                            div()
+                                                .text_size(s(14.0, scale))
+                                                .line_height(relative(1.15))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::text_primary())
+                                                .truncate()
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(s(12.0, scale))
+                                                .line_height(relative(1.15))
+                                                .text_color(theme::text_secondary())
+                                                .truncate()
+                                                .child(subtitle),
+                                        ),
+                                )
+                                .child({
+                                    let more_id = format!("live-hit-more-{row_idx}");
+                                    let btn = div()
+                                        .id(SharedString::from(more_id.clone()))
+                                        .flex_none()
+                                        .size(s(28.0, scale))
+                                        .rounded(s(14.0, scale))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .tooltip(move |_, cx| {
+                                            theme::TooltipPill::build("More options", scale, cx)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        });
+                                    theme::apply_smooth_hover(
+                                        btn,
+                                        more_id,
+                                        theme::transparent(),
+                                        theme::active_pill(),
+                                    )
+                                        .on_click(move |event, _, cx| {
+                                            cx.stop_propagation();
+                                            open_hit_menu(event.position(), cx);
+                                        })
+                                        .child(
+                                            svg()
+                                                .path("icons/more.svg")
+                                                .size(s(16.0, scale))
+                                                .text_color(theme::text_secondary()),
+                                        )
+                                })
+                        }))
+                        .into_any_element()
+                }
             }
         }
     };
@@ -1338,16 +1884,28 @@ fn render_live_search_dropdown(
     let focus_all = root_focus.clone();
     let query_for_all = query.clone();
 
-    let base_top = sf(64.0, scale);
+    let base_top = if vp_h < 620.0 {
+        sf(56.0, scale)
+    } else {
+        sf(64.0, scale)
+    };
+    let right_x = if vp_w < 680.0 {
+        12.0
+    } else {
+        sf(90.0, scale)
+    };
+    let card_w = (vp_w - 24.0).clamp(240.0, sf(400.0, scale));
+    let max_body_h = (vp_h - base_top - 120.0).clamp(160.0, sf(360.0, scale));
+    let corner_r = s(12.0, scale);
     div()
         .id("live-search-dropdown")
         .occlude()
         .absolute()
-        .top(px(base_top))
-        .right(s(90.0, scale))
-        .w(s(400.0, scale))
-        .rounded(s(12.0, scale))
-        .bg(theme::popover_bg())
+        .top(px(base_top - 12.0 * (1.0 - open_t)))
+        .right(px(right_x))
+        .opacity(open_t)
+        .w(px(card_w))
+        .rounded(corner_r)
         .border_1()
         .border_color(theme::glass_rim_border())
         .shadow(vec![theme::glass_shadow(scale)])
@@ -1361,15 +1919,23 @@ fn render_live_search_dropdown(
         })
         .flex()
         .flex_col()
-        .child(body)
+        .child(theme::floating_glass_layers(palette, angle_deg, corner_r))
         .child(
             div()
+                .id("live-search-scroll-body")
+                .relative()
+                .max_h(px(max_body_h))
+                .overflow_y_scroll()
+                .child(body),
+        )
+        .when(!show_history, |el| {
+            let btn = div()
                 .id("live-search-see-all")
+                .relative()
                 .border_t_1()
                 .border_color(theme::glass_border())
                 .px(s(14.0, scale))
                 .py(s(10.0, scale))
-                .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
                 .cursor_pointer()
                 .text_size(s(13.0, scale))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -1384,23 +1950,23 @@ fn render_live_search_dropdown(
                     state_all.update(cx, |s, cx| s.submit_search(q, cx));
                     focus_all.focus(window);
                 })
-                .child(format!("See all results for \"{query}\"")),
-        )
-        .with_animation(
-            SharedString::from(format!("live-search-slide-{anim_gen}")),
-            Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
-            move |el, delta| {
-                el.top(px(base_top - 10.0 * (1.0 - delta)))
-                    .opacity(delta)
-            },
-        )
+                .child(format!("See all results for \"{query}\""));
+            el.child(theme::apply_smooth_hover(
+                btn,
+                "live-search-see-all",
+                theme::transparent(),
+                theme::glass_surface_hover(),
+            ))
+        })
         .into_any_element()
 }
 
 fn render_context_menu_overlay(
     menu: &ActiveContextMenu,
     view_handle: &Entity<EchoApp>,
-    anim_gen: u64,
+    palette: AmbientPalette,
+    angle_deg: f32,
+    open_t: f32,
     scale: f32,
     window: &Window,
 ) -> AnyElement {
@@ -1413,17 +1979,17 @@ fn render_context_menu_overlay(
         .clamp(12.0, (f32::from(vp.height) - menu_h - 12.0).max(12.0));
 
     let view_out = view_handle.clone();
+    let corner_r = s(10.0, scale);
 
     div()
         .id("card-context-menu")
         .occlude()
         .absolute()
         .left(px(left_px))
-        .top(px(top_px))
+        .top(px(top_px + 10.0 * (1.0 - open_t)))
+        .opacity(open_t)
         .w(px(menu_w))
-        .p(s(6.0, scale))
-        .rounded(s(10.0, scale))
-        .bg(theme::popover_bg())
+        .rounded(corner_r)
         .border_1()
         .border_color(theme::glass_rim_border())
         .shadow(vec![theme::glass_shadow(scale)])
@@ -1431,49 +1997,50 @@ fn render_context_menu_overlay(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down_out(move |_, _, cx| {
             view_out.update(cx, |this, cx| {
-                this.active_menu = None;
-                cx.notify();
+                this.close_menu(cx);
             });
         })
-        .flex()
-        .flex_col()
-        .gap(s(2.0, scale))
+        .child(theme::floating_glass_layers(palette, angle_deg, corner_r))
         .child(
             div()
-                .px(s(10.0, scale))
-                .py(s(4.0, scale))
-                .text_size(s(11.0, scale))
-                .text_color(theme::text_muted())
-                .truncate()
-                .child(menu.title.clone()),
-        )
-        .children(menu.items.iter().enumerate().map(|(idx, item)| {
-            let cb = item.on_click.clone();
-            let view_item = view_handle.clone();
-            div()
-                .id(SharedString::from(format!("context-menu-item-{idx}")))
-                .px(s(10.0, scale))
-                .py(s(8.0, scale))
-                .rounded(s(6.0, scale))
-                .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
-                .cursor_pointer()
-                .text_size(s(13.0, scale))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::text_primary())
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    view_item.update(cx, |this, _| {
-                        this.active_menu = None;
-                    });
-                    cb(cx);
-                })
-                .child(item.label.clone())
-        }))
-        .with_animation(
-            SharedString::from(format!("context-menu-slide-{anim_gen}")),
-            Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-            move |el, delta| el.top(px(top_px + 8.0 * (1.0 - delta))).opacity(delta),
+                .relative()
+                .p(s(6.0, scale))
+                .flex()
+                .flex_col()
+                .gap(s(2.0, scale))
+                .child(
+                    div()
+                        .px(s(10.0, scale))
+                        .py(s(4.0, scale))
+                        .text_size(s(11.0, scale))
+                        .text_color(theme::text_muted())
+                        .truncate()
+                        .child(menu.title.clone()),
+                )
+                .children(menu.items.iter().enumerate().map(|(idx, item)| {
+                    let cb = item.on_click.clone();
+                    let view_item = view_handle.clone();
+                    let item_id = format!("context-menu-item-{idx}");
+                    let row = div()
+                        .id(SharedString::from(item_id.clone()))
+                        .px(s(10.0, scale))
+                        .py(s(8.0, scale))
+                        .rounded(s(6.0, scale))
+                        .cursor_pointer()
+                        .text_size(s(13.0, scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_primary())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            view_item.update(cx, |this, cx| {
+                                this.close_menu(cx);
+                            });
+                            cb(cx);
+                        });
+                    theme::with_smooth_hover(row, item_id, theme::glass_surface_hover(), s(6.0, scale))
+                        .child(item.label.clone())
+                })),
         )
         .into_any_element()
 }
@@ -1485,23 +2052,21 @@ fn settings_pill(
     scale: f32,
     on_click: impl Fn(&mut App) + 'static,
 ) -> AnyElement {
-    div()
-        .id(id.into())
+    let id_str: SharedString = id.into();
+    let active_t = motion::transition_delayed(
+        &format!("{}-active", id_str.as_ref()),
+        active,
+        45.0,
+        220.0,
+    );
+    let border_c = motion::lerp_rgba(theme::glass_border(), theme::focus_ring(), active_t);
+    let pill = div()
+        .id(id_str.clone())
         .px(s(12.0, scale))
         .py(s(6.0, scale))
         .rounded(s(14.0, scale))
-        .bg(if active {
-            theme::active_pill()
-        } else {
-            theme::glass_surface()
-        })
         .border_1()
-        .border_color(if active {
-            theme::focus_ring()
-        } else {
-            theme::glass_border()
-        })
-        .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
+        .border_color(border_c)
         .cursor_pointer()
         .text_size(s(12.0, scale))
         .font_weight(if active {
@@ -1514,9 +2079,17 @@ fn settings_pill(
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
             on_click(cx);
-        })
-        .child(label.into())
-        .into_any_element()
+        });
+    theme::apply_smooth_button_bg(
+        pill,
+        id_str.as_ref(),
+        active,
+        theme::glass_surface(),
+        theme::active_pill(),
+        theme::glass_surface_hover(),
+    )
+    .child(label.into())
+    .into_any_element()
 }
 
 fn settings_switch(
@@ -1529,7 +2102,14 @@ fn settings_switch(
     let track_h = sf(22.0, scale);
     let dot_d = sf(16.0, scale);
     let pad = (track_h - dot_d) * 0.5;
-    let dot_left = if on { track_w - dot_d - pad } else { pad };
+    let on_t = motion::spring(
+        format!("switch-{id}"),
+        if on { 1.0 } else { 0.0 },
+        MotionProfile::Pill,
+    );
+    let dot_left = pad + (track_w - dot_d - pad * 2.0) * on_t.clamp(-0.08, 1.08);
+    let track_bg = motion::lerp_rgba(rgba(0xFFFFFF2A), theme::accent_seeker(), on_t);
+    let border_c = motion::lerp_rgba(theme::glass_border(), theme::focus_ring(), on_t);
 
     div()
         .id(id)
@@ -1537,17 +2117,9 @@ fn settings_switch(
         .w(px(track_w))
         .h(px(track_h))
         .rounded(px(track_h * 0.5))
-        .bg(if on {
-            theme::accent_seeker()
-        } else {
-            rgba(0xFFFFFF2A)
-        })
+        .bg(track_bg)
         .border_1()
-        .border_color(if on {
-            theme::focus_ring()
-        } else {
-            theme::glass_border()
-        })
+        .border_color(border_c)
         .relative()
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1735,14 +2307,239 @@ fn settings_slider_row(
         .into_any_element()
 }
 
+fn settings_tab_index(tab: SettingsTab) -> usize {
+    match tab {
+        SettingsTab::General => 0,
+        SettingsTab::Look => 1,
+        SettingsTab::Motion => 2,
+        SettingsTab::Audio => 3,
+        SettingsTab::Lyrics => 4,
+        SettingsTab::Display => 5,
+        SettingsTab::About => 6,
+    }
+}
+
+fn render_settings_about_tab(
+    state_entity: &Entity<EchoState>,
+    view_handle: &Entity<EchoApp>,
+    update_check_status: Option<String>,
+    scale: f32,
+) -> AnyElement {
+    let view_update = view_handle.clone();
+    let state_toast = state_entity.clone();
+    div()
+        .flex()
+        .flex_col()
+        .gap(s(12.0, scale))
+        .child(
+            div()
+                .w_full()
+                .p(s(12.0, scale))
+                .rounded(s(10.0, scale))
+                .bg(theme::glass_surface())
+                .border_1()
+                .border_color(theme::glass_border())
+                .flex()
+                .flex_col()
+                .gap(s(8.0, scale))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(s(8.0, scale))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(s(8.0, scale))
+                                .child(
+                                    img(ImageSource::Resource(Resource::Embedded("logo.png".into())))
+                                        .h(s(22.0, scale))
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(s(12.0, scale))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_secondary())
+                                        .child("v0.1.0"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(s(4.0, scale))
+                                .text_size(s(12.0, scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_secondary())
+                                .child("leanwell")
+                                .child(
+                                    svg()
+                                        .path("icons/copyright.svg")
+                                        .size(s(13.0, scale))
+                                        .text_color(theme::text_secondary()),
+                                )
+                                .child("2026"),
+                        ),
+                )
+                .child({
+                    let btn = div()
+                        .id("about-github-link")
+                        .w_full()
+                        .px(s(10.0, scale))
+                        .py(s(7.0, scale))
+                        .rounded(s(8.0, scale))
+                        .border_1()
+                        .border_color(theme::glass_border())
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(s(8.0, scale))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(|_, _, cx| {
+                            cx.stop_propagation();
+                            cx.open_url("https://github.com/leanwell/echo-windows");
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(s(11.0, scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .truncate()
+                                .child("https://github.com/leanwell/echo-windows"),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(s(11.0, scale))
+                                .text_color(theme::accent_seeker())
+                                .child("Open"),
+                        );
+                    theme::apply_smooth_hover(
+                        btn,
+                        "about-github-link",
+                        theme::glass_surface(),
+                        theme::glass_surface_hover(),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(s(8.0, scale))
+                        .pt(s(2.0, scale))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(s(11.0, scale))
+                                .text_color(theme::text_muted())
+                                .child(
+                                    update_check_status
+                                        .unwrap_or_else(|| "Automatic update checks".to_string()),
+                                ),
+                        )
+                        .child(settings_pill(
+                            "about-check-updates",
+                            "Check for updates",
+                            false,
+                            scale,
+                            move |cx| {
+                                view_update.update(cx, |this, cx| {
+                                    this.update_check_status = Some(
+                                        "Update checks coming soon (v0.1.0)".to_string(),
+                                    );
+                                    cx.notify();
+                                });
+                                state_toast.update(cx, |s, cx| {
+                                    s.show_toast("Update checks coming soon (v0.1.0)", cx);
+                                });
+                            },
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .p(s(12.0, scale))
+                .rounded(s(10.0, scale))
+                .bg(theme::glass_surface())
+                .border_1()
+                .border_color(theme::glass_border())
+                .flex()
+                .flex_col()
+                .gap(s(4.0, scale))
+                .child(
+                    div()
+                        .text_size(s(12.0, scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child("License"),
+                )
+                .child(
+                    div()
+                        .text_size(s(11.0, scale))
+                        .text_color(theme::text_secondary())
+                        .child("GNU General Public License v3.0 (GPL-3.0)"),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .p(s(12.0, scale))
+                .rounded(s(10.0, scale))
+                .bg(theme::glass_surface())
+                .border_1()
+                .border_color(theme::glass_border())
+                .flex()
+                .flex_col()
+                .gap(s(4.0, scale))
+                .child(
+                    div()
+                        .text_size(s(12.0, scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child("Credits"),
+                )
+                .child(
+                    div()
+                        .text_size(s(11.0, scale))
+                        .text_color(theme::text_secondary())
+                        .child("Built with GPUI, rustypipe, rodio, souvlaki, and rusqlite."),
+                )
+                .child(
+                    div()
+                        .text_size(s(11.0, scale))
+                        .text_color(theme::text_muted())
+                        .child("Lyrics and media tools: Better Lyrics, Unison, LRCLIB, yt-dlp."),
+                ),
+        )
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_settings_modal(
     state_entity: &Entity<EchoState>,
     view_handle: &Entity<EchoApp>,
     active_tab: SettingsTab,
+    update_check_status: Option<String>,
     slider_drag: &SliderDragState,
-    anim_gen: u64,
+    open_t: f32,
+    palette: AmbientPalette,
+    angle_deg: f32,
     scale: f32,
+    vp_w: f32,
     vp_h: f32,
     cx: &App,
 ) -> AnyElement {
@@ -1751,6 +2548,7 @@ fn render_settings_modal(
     let (
         lyrics_cfg,
         shader,
+        motion_cfg,
         crossfade_enabled,
         crossfade_intensity,
         current_track,
@@ -1768,6 +2566,7 @@ fn render_settings_modal(
         (
             s.lyrics_settings.clone(),
             s.shader_settings,
+            s.motion_settings,
             s.crossfade_enabled,
             s.crossfade_intensity,
             cur,
@@ -1777,8 +2576,19 @@ fn render_settings_modal(
         )
     };
 
-    let base_top = sf(64.0, scale);
-    let max_card_h = (vp_h - sf(175.0, scale)).clamp(300.0, sf(650.0, scale));
+    let base_top = if vp_h < 620.0 {
+        sf(56.0, scale)
+    } else {
+        sf(64.0, scale)
+    };
+    let right_x = if vp_w < 680.0 {
+        12.0
+    } else {
+        sf(33.0, scale)
+    };
+    let modal_w = (vp_w - 24.0).clamp(280.0, sf(430.0, scale));
+    let max_card_h = (vp_h - sf(145.0, scale)).clamp(240.0, sf(650.0, scale));
+    let corner_r = s(14.0, scale);
 
     let tab_body: AnyElement = match active_tab {
         SettingsTab::General => div()
@@ -1970,6 +2780,107 @@ fn render_settings_modal(
             .flex()
             .flex_col()
             .gap(s(14.0, scale))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(s(8.0, scale))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(s(13.0, scale))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .child("UI Fluidness"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(s(11.0, scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::accent_seeker())
+                                    .child(format!(
+                                        "{}% · {}",
+                                        (motion_cfg.fluidness * 100.0).round() as u32,
+                                        motion_cfg.preset_label()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(s(11.0, scale))
+                            .text_color(theme::text_muted())
+                            .child(
+                                "Controls how lush and silky hover, click, navigation, and overlay transitions feel.",
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(s(6.0, scale))
+                            .children(MotionSettings::PRESETS.iter().map(|&(label, val)| {
+                                let active = (motion_cfg.fluidness - val).abs() < 0.06;
+                                let st = state_entity.clone();
+                                settings_pill(
+                                    format!("motion-preset-{label}"),
+                                    label,
+                                    active,
+                                    scale,
+                                    move |cx| {
+                                        st.update(cx, |s, cx| {
+                                            s.update_motion_settings(|m| m.fluidness = val, cx);
+                                        });
+                                    },
+                                )
+                            })),
+                    ),
+            )
+            .child(settings_slider_row(
+                "slider-ui-fluidness",
+                "Fluidness level",
+                format!("{}%", (motion_cfg.fluidness * 100.0).round() as u32),
+                motion_cfg.fluidness / 1.50,
+                slider_drag,
+                scale,
+                {
+                    let st = state_entity.clone();
+                    Rc::new(move |frac, cx| {
+                        let val = ((frac * 1.50) * 20.0).round() / 20.0;
+                        st.update(cx, |s, cx| {
+                            s.update_motion_settings(|m| m.fluidness = val.clamp(0.0, 1.50), cx);
+                        });
+                    })
+                },
+            ))
+            .child(settings_toggle_row(
+                "motion-sleek-curves",
+                "Sleek spring curves",
+                "Use spring physics and tactile press feedback across buttons, tabs, and panels.",
+                motion_cfg.sleek_curves,
+                scale,
+                {
+                    let st = state_entity.clone();
+                    move |cx| {
+                        st.update(cx, |s, cx| {
+                            s.update_motion_settings(|m| m.sleek_curves = !m.sleek_curves, cx);
+                        });
+                    }
+                },
+            ))
+            .child(div().w_full().h(px(1.0)).bg(theme::glass_border()))
+            .child(
+                div()
+                    .text_size(s(12.0, scale))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_secondary())
+                    .child("Background Shader Motion"),
+            )
             .child(settings_slider_row(
                 "slider-anim-speed",
                 "Animation speed",
@@ -2230,7 +3141,14 @@ fn render_settings_modal(
                     .child("Applied live across navigation, cards, lyrics, and controls."),
             )
             .into_any_element(),
+        SettingsTab::About => {
+            render_settings_about_tab(state_entity, view_handle, update_check_status, scale)
+        }
     };
+
+    let cur_tab_idx = settings_tab_index(active_tab) as f32;
+    let pill_pos = motion::spring("settings-tab-pill", cur_tab_idx, MotionProfile::Pill);
+    let tab_body_t = motion::spring("settings-tab-enter", 1.0, MotionProfile::Route).clamp(0.0, 1.0);
 
     div()
         .id("settings-modal-backdrop")
@@ -2239,8 +3157,7 @@ fn render_settings_modal(
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             cx.stop_propagation();
             view_backdrop.update(cx, |this, cx| {
-                this.settings_open = false;
-                cx.notify();
+                this.set_settings_open(false, cx);
             });
         })
         .child(
@@ -2248,13 +3165,14 @@ fn render_settings_modal(
                 .id("settings-modal-card")
                 .occlude()
                 .absolute()
-                .top(px(base_top))
-                .right(s(33.0, scale))
-                .w(s(430.0, scale))
+                .top(px(base_top - 16.0 * (1.0 - open_t)))
+                .right(px(right_x))
+                .opacity(open_t)
+                .w(px(modal_w))
                 .max_h(px(max_card_h))
                 .p(s(18.0, scale))
-                .rounded(s(14.0, scale))
-                .bg(theme::popover_bg())
+                .rounded(corner_r)
+                .overflow_hidden()
                 .border_1()
                 .border_color(theme::glass_rim_border())
                 .shadow(vec![theme::glass_shadow(scale)])
@@ -2262,6 +3180,7 @@ fn render_settings_modal(
                 .flex()
                 .flex_col()
                 .gap(s(14.0, scale))
+                .child(theme::floating_glass_layers(palette, angle_deg, corner_r))
                 .child(
                     div()
                         .flex()
@@ -2275,8 +3194,8 @@ fn render_settings_modal(
                                 .text_color(theme::text_primary())
                                 .child("Shaders & Settings"),
                         )
-                        .child(
-                            div()
+                        .child({
+                            let btn = div()
                                 .id("settings-close-btn")
                                 .px(s(11.0, scale))
                                 .py(s(5.0, scale))
@@ -2284,19 +3203,23 @@ fn render_settings_modal(
                                 .bg(theme::glass_surface())
                                 .border_1()
                                 .border_color(theme::glass_border())
-                                .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
                                 .cursor_pointer()
                                 .text_size(s(12.0, scale))
                                 .text_color(theme::text_secondary())
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
                                     view_close.update(cx, |this, cx| {
-                                        this.settings_open = false;
-                                        cx.notify();
+                                        this.set_settings_open(false, cx);
                                     });
-                                })
-                                .child("Close"),
-                        ),
+                                });
+                            theme::with_smooth_hover(
+                                btn,
+                                "settings-close-btn",
+                                theme::glass_surface_hover(),
+                                s(14.0, scale),
+                            )
+                            .child("Close")
+                        }),
                 )
                 .child(
                     div()
@@ -2393,60 +3316,92 @@ fn render_settings_modal(
                         .bg(theme::glass_surface())
                         .border_1()
                         .border_color(theme::glass_border())
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(s(4.0, scale))
-                        .children(
-                            [
-                                (SettingsTab::General, "General"),
-                                (SettingsTab::Look, "Look"),
-                                (SettingsTab::Motion, "Motion"),
-                                (SettingsTab::Audio, "Audio"),
-                                (SettingsTab::Lyrics, "Lyrics"),
-                                (SettingsTab::Display, "Display"),
-                            ]
-                            .into_iter()
-                            .map(|(tab, label)| {
-                                let active = active_tab == tab;
-                                let vh = view_handle.clone();
-                                div()
-                                    .id(SharedString::from(format!("settings-tab-{label}")))
-                                    .flex_1()
-                                    .py(s(6.0, scale))
-                                    .rounded(s(8.0, scale))
-                                    .bg(if active {
-                                        theme::active_pill()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .hover(|el| el.bg(theme::glass_surface_hover()))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(s(11.0, scale))
-                                    .font_weight(if active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if active {
-                                        theme::text_primary()
-                                    } else {
-                                        theme::text_secondary()
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        vh.update(cx, |this, cx| {
-                                            this.settings_tab = tab;
-                                            cx.notify();
-                                        });
-                                    })
-                                    .child(label)
-                            }),
+                        .child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .id("settings-tab-pill")
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(relative(pill_pos / 7.0))
+                                        .w(relative(1.0 / 7.0))
+                                        .rounded(s(8.0, scale))
+                                        .bg(theme::active_pill()),
+                                )
+                                .children(
+                                    [
+                                        (SettingsTab::General, "General"),
+                                        (SettingsTab::Look, "Look"),
+                                        (SettingsTab::Motion, "Motion"),
+                                        (SettingsTab::Audio, "Audio"),
+                                        (SettingsTab::Lyrics, "Lyrics"),
+                                        (SettingsTab::Display, "Display"),
+                                        (SettingsTab::About, "About"),
+                                    ]
+                                    .into_iter()
+                                    .map(|(tab, label)| {
+                                        let active = active_tab == tab;
+                                        let vh = view_handle.clone();
+                                        let tab_id = format!("settings-tab-{label}");
+                                        let tab_btn = div()
+                                            .id(SharedString::from(tab_id.clone()))
+                                            .relative()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .py(s(6.0, scale))
+                                            .rounded(s(8.0, scale))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(s(10.5, scale))
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if active {
+                                                theme::text_primary()
+                                            } else {
+                                                theme::text_secondary()
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                vh.update(cx, |this, cx| {
+                                                    if this.settings_tab != tab {
+                                                        this.settings_tab = tab;
+                                                        motion::trigger_from(
+                                                            "settings-tab-enter",
+                                                            0.0,
+                                                            1.0,
+                                                            MotionProfile::Route,
+                                                        );
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            })
+                                            .child(label);
+                                        if active {
+                                            tab_btn
+                                        } else {
+                                            theme::apply_smooth_hover(
+                                                tab_btn,
+                                                tab_id,
+                                                theme::transparent(),
+                                                theme::glass_surface_hover(),
+                                            )
+                                        }
+                                    }),
+                                ),
                         ),
                 )
                 .child(
@@ -2459,59 +3414,67 @@ fn render_settings_modal(
                         .on_scroll_wheel(|_, window, _| {
                             window.refresh();
                         })
-                        .child(tab_body),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .pt(s(10.0, scale))
-                        .border_t_1()
-                        .border_color(theme::glass_border())
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(s(8.0, scale))
                         .child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .gap(s(6.0, scale))
-                                .child(settings_pill("settings-import", "Import", false, scale, {
-                                    let st = state_entity.clone();
-                                    move |cx| {
-                                        let text = cx
-                                            .read_from_clipboard()
-                                            .and_then(|item| item.text())
-                                            .unwrap_or_default();
-                                        st.update(cx, |s, cx| {
-                                            s.import_preferences_json(&text, cx);
-                                        });
-                                    }
-                                }))
-                                .child(settings_pill("settings-export", "Export", false, scale, {
-                                    let st = state_entity.clone();
-                                    move |cx| {
-                                        let json = st.read(cx).export_preferences_json();
-                                        cx.write_to_clipboard(ClipboardItem::new_string(json));
-                                        st.update(cx, |s, cx| {
-                                            s.show_toast("Exported settings JSON to clipboard", cx);
-                                        });
-                                    }
-                                })),
-                        )
-                        .child(settings_pill("settings-reset", "Reset", false, scale, {
-                            let st = state_entity.clone();
-                            move |cx| {
-                                st.update(cx, |s, cx| s.reset_shader_settings(cx));
-                            }
-                        })),
+                                .id("settings-tab-body")
+                                .relative()
+                                .w_full()
+                                .top(px(10.0 * (1.0 - tab_body_t)))
+                                .opacity(tab_body_t)
+                                .child(tab_body),
+                        ),
                 )
-                .with_animation(
-                    SharedString::from(format!("settings-card-slide-{anim_gen}")),
-                    Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
-                    move |el, delta| el.top(px(base_top - 12.0 * (1.0 - delta))).opacity(delta),
-                ),
+                .when(active_tab != SettingsTab::About, |card| {
+                    card.child(
+                        div()
+                            .w_full()
+                            .pt(s(10.0, scale))
+                            .border_t_1()
+                            .border_color(theme::glass_border())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(s(8.0, scale))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(s(6.0, scale))
+                                    .child(settings_pill("settings-import", "Import", false, scale, {
+                                        let st = state_entity.clone();
+                                        move |cx| {
+                                            let text = cx
+                                                .read_from_clipboard()
+                                                .and_then(|item| item.text())
+                                                .unwrap_or_default();
+                                            st.update(cx, |s, cx| {
+                                                s.import_preferences_json(&text, cx);
+                                            });
+                                        }
+                                    }))
+                                    .child(settings_pill("settings-export", "Export", false, scale, {
+                                        let st = state_entity.clone();
+                                        move |cx| {
+                                            let json = st.read(cx).export_preferences_json();
+                                            cx.write_to_clipboard(ClipboardItem::new_string(json));
+                                            st.update(cx, |s, cx| {
+                                                s.show_toast(
+                                                    "Exported settings JSON to clipboard",
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    })),
+                            )
+                            .child(settings_pill("settings-reset", "Reset", false, scale, {
+                                let st = state_entity.clone();
+                                move |cx| {
+                                    st.update(cx, |s, cx| s.reset_shader_settings(cx));
+                                }
+                            })),
+                    )
+                }),
         )
         .into_any_element()
 }
@@ -2582,27 +3545,24 @@ fn render_settings_lyrics_tab(
                         .children(LyricsTheme::all().into_iter().map(|t| {
                             let active = cfg.theme == t;
                             let st = state_entity.clone();
-                            div()
-                                .id(SharedString::from(format!(
-                                    "lyrics-theme-{}",
-                                    t.display_name()
-                                )))
+                            let card_id = format!("lyrics-theme-{}", t.display_name());
+                            let base_bg = if active {
+                                theme::active_pill()
+                            } else {
+                                theme::glass_surface()
+                            };
+                            let card = div()
+                                .id(SharedString::from(card_id.clone()))
                                 .w(s(182.0, scale))
                                 .px(s(10.0, scale))
                                 .py(s(8.0, scale))
                                 .rounded(s(10.0, scale))
-                                .bg(if active {
-                                    theme::active_pill()
-                                } else {
-                                    theme::glass_surface()
-                                })
                                 .border_1()
                                 .border_color(if active {
                                     theme::focus_ring()
                                 } else {
                                     theme::glass_border()
                                 })
-                                .hover(|el| el.bg(theme::glass_surface_hover()))
                                 .cursor_pointer()
                                 .flex()
                                 .flex_col()
@@ -2626,7 +3586,13 @@ fn render_settings_lyrics_tab(
                                         .text_color(theme::text_muted())
                                         .truncate()
                                         .child(t.author()),
-                                )
+                                );
+                            theme::apply_smooth_hover(
+                                card,
+                                card_id,
+                                base_bg,
+                                theme::glass_surface_hover(),
+                            )
                         })),
                 ),
         )

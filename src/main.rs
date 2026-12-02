@@ -36,11 +36,20 @@ fn main() {
 
     let runtime = Arc::new(
         RuntimeBuilder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .thread_name("echo-async")
             .enable_all()
             .build()
             .expect("create tokio runtime"),
+    );
+    // Isolate audio chunk streaming from search/thumbnail I/O so playback never stutters.
+    let audio_runtime = Arc::new(
+        RuntimeBuilder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("echo-audio-io")
+            .enable_all()
+            .build()
+            .expect("create audio tokio runtime"),
     );
 
     let store = Arc::new(
@@ -60,7 +69,7 @@ fn main() {
     let images = Arc::new(ImageCache::new());
 
     let (audio_tx, audio_rx) = mpsc::unbounded_channel();
-    let audio = AudioHandle::spawn(runtime.clone(), audio_tx);
+    let audio = AudioHandle::spawn(audio_runtime, audio_tx);
 
     let (smtc_tx, smtc_rx) = mpsc::unbounded_channel();
     let smtc = WindowsSmtc::new(smtc_tx);
@@ -92,7 +101,7 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(960.0), px(680.0))),
+                window_min_size: Some(size(px(460.0), px(540.0))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Echo".into()),
                     appears_transparent: false,

@@ -9,8 +9,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::models::{
     AlbumItem, AmbientPalette, ArtistItem, EchoPreferencesExport, ExpandedTab, LoadState,
-    LyricsAlign, LyricsData, LyricsSettings, LyricsTheme, RepeatMode, Route, SearchResults,
-    ShaderSettings, Track,
+    LyricsAlign, LyricsData, LyricsSettings, LyricsTheme, MotionSettings, RepeatMode, Route,
+    SearchResults, ShaderSettings, Track,
 };
 use crate::services::audio::{AudioCommand, AudioEvent, AudioHandle};
 use crate::services::lyrics::LyricsService;
@@ -204,14 +204,17 @@ impl QueueState {
 }
 
 pub const DEFAULT_UI_SCALE: f32 = 0.78;
+pub const TOAST_DURATION_MS: u64 = 2600;
 
 pub struct EchoState {
     pub services: Services,
     pub route: Route,
     pub previous_dashboard_route: Route,
+    pub last_expanded_tab: ExpandedTab,
     pub search_open: bool,
     pub search_query: String,
     pub search_results: LoadState<SearchResults>,
+    pub search_history: Vec<String>,
     pub live_search_query: String,
     pub live_search_results: LoadState<SearchResults>,
     pub ui_scale: f32,
@@ -238,6 +241,7 @@ pub struct EchoState {
     pub repeat_mode: RepeatMode,
     pub lyrics_settings: LyricsSettings,
     pub shader_settings: ShaderSettings,
+    pub motion_settings: MotionSettings,
     pub crossfade_enabled: bool,
     pub crossfade_intensity: f32,
     pub expanded_fullscreen: bool,
@@ -249,6 +253,7 @@ pub struct EchoState {
     pub ambient_angle_deg: f32,
     pub active_cover_hi: Option<Arc<RenderImage>>,
     pub active_cover_blurred_frames: Option<Arc<RenderImage>>,
+    pub prev_cover_blurred_frames: Option<Arc<RenderImage>>,
     pub active_cover_source: Option<Arc<image::DynamicImage>>,
     pub active_cover_luminance: f32,
     pub audio_level: f32,
@@ -269,6 +274,7 @@ pub struct EchoState {
     _live_search_task: Option<Task<()>>,
     _toast_task: Option<Task<()>>,
     _shader_rebuild_task: Option<Task<()>>,
+    _prev_cover_clear_task: Option<Task<()>>,
     _audio_pump_task: Option<Task<()>>,
     _smtc_pump_task: Option<Task<()>>,
 }
@@ -320,6 +326,16 @@ impl EchoState {
             .flatten()
             .and_then(|v| serde_json::from_str::<RepeatMode>(&v).ok())
             .unwrap_or_default();
+        let last_expanded_tab = match services
+            .store
+            .get_setting("last_expanded_tab")
+            .ok()
+            .flatten()
+            .as_deref()
+        {
+            Some("lyrics") => ExpandedTab::Lyrics,
+            _ => ExpandedTab::UpNext,
+        };
         let lyrics_settings = services
             .store
             .get_setting("lyrics_settings")
@@ -333,6 +349,13 @@ impl EchoState {
             .ok()
             .flatten()
             .and_then(|v| serde_json::from_str::<ShaderSettings>(&v).ok())
+            .unwrap_or_default();
+        let motion_settings = services
+            .store
+            .get_setting("motion_settings")
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str::<MotionSettings>(&v).ok())
             .unwrap_or_default();
         let crossfade_enabled = services
             .store
@@ -348,6 +371,14 @@ impl EchoState {
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(0.50)
             .clamp(0.10, 1.00);
+        let mut search_history = services
+            .store
+            .get_setting("search_history")
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+            .unwrap_or_default();
+        search_history.truncate(6);
 
         services.audio.send(AudioCommand::SetVolume(if muted { 0.0 } else { volume }));
         services.audio.send(AudioCommand::SetCrossfade {
@@ -359,9 +390,11 @@ impl EchoState {
             services,
             route: Route::Home,
             previous_dashboard_route: Route::Home,
+            last_expanded_tab,
             search_open: false,
             search_query: String::new(),
             search_results: LoadState::Idle,
+            search_history,
             live_search_query: String::new(),
             live_search_results: LoadState::Idle,
             ui_scale,
@@ -385,6 +418,7 @@ impl EchoState {
             repeat_mode,
             lyrics_settings,
             shader_settings,
+            motion_settings,
             crossfade_enabled,
             crossfade_intensity,
             expanded_fullscreen: false,
@@ -395,6 +429,7 @@ impl EchoState {
             ambient_angle_deg: 24.0,
             active_cover_hi: None,
             active_cover_blurred_frames: None,
+            prev_cover_blurred_frames: None,
             active_cover_source: None,
             active_cover_luminance: 0.0,
             audio_level: 0.0,
@@ -414,6 +449,7 @@ impl EchoState {
             _live_search_task: None,
             _toast_task: None,
             _shader_rebuild_task: None,
+            _prev_cover_clear_task: None,
             _audio_pump_task: None,
             _smtc_pump_task: None,
         };
@@ -644,7 +680,7 @@ impl EchoState {
             self.expanded_fullscreen = false;
             self.route = self.previous_dashboard_route.clone();
         } else {
-            self.route = Route::Expanded(ExpandedTab::UpNext);
+            self.route = Route::Expanded(self.last_expanded_tab);
         }
         self.prefetch_images_for_route(cx);
         self.sync_ambient_timer(cx);
@@ -665,7 +701,7 @@ impl EchoState {
         let seq = self.toast_seq;
         self._toast_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(2600))
+                .timer(Duration::from_millis(TOAST_DURATION_MS))
                 .await;
             let _ = this.update(cx, |state, cx| {
                 if state.toast_seq == seq {
@@ -678,6 +714,12 @@ impl EchoState {
     }
 
     pub fn open_expanded_tab(&mut self, tab: ExpandedTab, cx: &mut Context<Self>) {
+        self.last_expanded_tab = tab;
+        let val = match tab {
+            ExpandedTab::UpNext => "up_next",
+            ExpandedTab::Lyrics => "lyrics",
+        };
+        let _ = self.services.store.set_setting("last_expanded_tab", val);
         self.route = Route::Expanded(tab);
         self.sync_ambient_timer(cx);
         self.sync_lyrics_timer(cx);
@@ -740,7 +782,7 @@ impl EchoState {
                     }
                     match res {
                         Ok(results) => {
-                            state.prefetch_search_result_images(&results, cx);
+                            state.prefetch_live_search_images(&results, cx);
                             state.live_search_results = LoadState::Loaded(results);
                         }
                         Err(err) => {
@@ -831,12 +873,41 @@ impl EchoState {
         );
     }
 
+    pub fn record_search_history(&mut self, query: &str) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.search_history
+            .retain(|q| !q.eq_ignore_ascii_case(trimmed));
+        self.search_history.insert(0, trimmed.to_string());
+        self.search_history.truncate(6);
+        if let Ok(json) = serde_json::to_string(&self.search_history) {
+            let _ = self.services.store.set_setting("search_history", &json);
+        }
+    }
+
+    pub fn remove_search_history(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.search_history.retain(|q| q != query);
+        if let Ok(json) = serde_json::to_string(&self.search_history) {
+            let _ = self.services.store.set_setting("search_history", &json);
+        }
+        cx.notify();
+    }
+
+    pub fn clear_search_history(&mut self, cx: &mut Context<Self>) {
+        self.search_history.clear();
+        let _ = self.services.store.set_setting("search_history", "[]");
+        cx.notify();
+    }
+
     pub fn submit_search(&mut self, query: String, cx: &mut Context<Self>) {
         let trimmed = query.trim().to_string();
         self.search_query = trimmed.clone();
         if trimmed.is_empty() {
             return;
         }
+        self.record_search_history(&trimmed);
         self.search_open = true;
         self.route = Route::Search;
         self.search_results = LoadState::Loading;
@@ -866,6 +937,7 @@ impl EchoState {
     }
 
     pub fn open_artist(&mut self, artist: ArtistItem, cx: &mut Context<Self>) {
+        self.expanded_fullscreen = false;
         let album = AlbumItem {
             id: artist.id.clone(),
             title: artist.name.clone(),
@@ -897,6 +969,7 @@ impl EchoState {
     }
 
     pub fn open_collection(&mut self, album: AlbumItem, cx: &mut Context<Self>) {
+        self.expanded_fullscreen = false;
         let id = album.id.clone();
         let is_playlist = album.is_playlist;
         self.route = Route::CollectionDetail(album);
@@ -917,6 +990,160 @@ impl EchoState {
                 };
                 state.prefetch_collection_images(cx);
                 cx.notify();
+            },
+        );
+    }
+
+    pub fn open_track_artist(&mut self, track: Track, cx: &mut Context<Self>) {
+        let primary_name = track
+            .artist
+            .split(',')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(track.artist.as_str())
+            .to_string();
+
+        if let Some(artist_id) = track.artist_id {
+            self.open_artist(
+                ArtistItem {
+                    id: artist_id,
+                    name: primary_name,
+                    thumbnail_url: track.thumbnail_url,
+                },
+                cx,
+            );
+            return;
+        }
+
+        let ytm = self.services.ytm.clone();
+        let rt = self.services.runtime.clone();
+        let video_id = track.id.clone();
+        self.spawn_tokio(
+            rt,
+            async move {
+                let meta = ytm.fetch_track_metadata(&video_id, track.album_id.as_deref()).await;
+                if let Some(id) = meta.artist_id {
+                    return Ok::<Option<ArtistItem>, ()>(Some(ArtistItem {
+                        id,
+                        name: primary_name.clone(),
+                        thumbnail_url: track.thumbnail_url.clone(),
+                    }));
+                }
+                Ok(ytm.resolve_artist_by_name(&primary_name).await)
+            },
+            cx,
+            move |state, res, cx| {
+                if let Ok(Some(artist)) = res {
+                    state.open_artist(artist, cx);
+                } else {
+                    state.submit_search(track.artist.clone(), cx);
+                }
+            },
+        );
+    }
+
+    pub fn open_track_album(&mut self, track: Track, cx: &mut Context<Self>) {
+        if let Some(album_id) = track.album_id.clone() {
+            let subtitle = match &track.year {
+                Some(y) => format!("{} - {y}", track.artist),
+                None => track.artist.clone(),
+            };
+            self.open_collection(
+                AlbumItem {
+                    id: album_id,
+                    title: track.album.unwrap_or_else(|| track.title.clone()),
+                    subtitle,
+                    thumbnail_url: track.thumbnail_url,
+                    is_playlist: false,
+                },
+                cx,
+            );
+            return;
+        }
+
+        let ytm = self.services.ytm.clone();
+        let rt = self.services.runtime.clone();
+        let track_clone = track.clone();
+        self.spawn_tokio(
+            rt,
+            async move {
+                let meta = ytm.fetch_track_metadata(&track_clone.id, None).await;
+                if let Some(id) = meta.album_id {
+                    let title = meta
+                        .album
+                        .or_else(|| track_clone.album.clone())
+                        .unwrap_or_else(|| track_clone.title.clone());
+                    let year = meta.year.or_else(|| track_clone.year.clone());
+                    let subtitle = match year {
+                        Some(y) => format!("{} - {y}", track_clone.artist),
+                        None => track_clone.artist.clone(),
+                    };
+                    return Some(AlbumItem {
+                        id,
+                        title,
+                        subtitle,
+                        thumbnail_url: track_clone.thumbnail_url.clone(),
+                        is_playlist: false,
+                    });
+                }
+                let q = match &track_clone.album {
+                    Some(alb) => format!("{} {alb}", track_clone.artist),
+                    None => format!("{} {}", track_clone.artist, track_clone.title),
+                };
+                ytm.resolve_album_by_query(&q).await
+            },
+            cx,
+            move |state, alb_opt, cx| {
+                if let Some(album) = alb_opt {
+                    state.open_collection(album, cx);
+                } else {
+                    state.open_track_artist(track.clone(), cx);
+                }
+            },
+        );
+    }
+
+    pub fn open_track_album_or_artist(&mut self, track: Track, cx: &mut Context<Self>) {
+        if track.album_id.is_some() || track.album.is_some() {
+            self.open_track_album(track, cx);
+            return;
+        }
+
+        let ytm = self.services.ytm.clone();
+        let rt = self.services.runtime.clone();
+        let track_clone = track.clone();
+        self.spawn_tokio(
+            rt,
+            async move { ytm.fetch_track_metadata(&track_clone.id, None).await },
+            cx,
+            move |state, meta, cx| {
+                if let Some(album_id) = meta.album_id {
+                    let year = meta.year.or_else(|| track.year.clone());
+                    let subtitle = match year {
+                        Some(y) => format!("{} - {y}", track.artist),
+                        None => track.artist.clone(),
+                    };
+                    state.open_collection(
+                        AlbumItem {
+                            id: album_id,
+                            title: meta
+                                .album
+                                .or_else(|| track.album.clone())
+                                .unwrap_or_else(|| track.title.clone()),
+                            subtitle,
+                            thumbnail_url: track.thumbnail_url.clone(),
+                            is_playlist: false,
+                        },
+                        cx,
+                    );
+                } else {
+                    let mut enriched = track.clone();
+                    if enriched.artist_id.is_none() {
+                        enriched.artist_id = meta.artist_id;
+                    }
+                    state.open_track_artist(enriched, cx);
+                }
             },
         );
     }
@@ -1252,13 +1479,6 @@ impl EchoState {
         cx.notify();
     }
 
-    pub fn shader_visible(&self) -> bool {
-        self.shader_settings.enabled
-            && (matches!(self.route, Route::Expanded(_))
-                || (self.shader_settings.show_on_browse_pages
-                    && self.active_cover_blurred_frames.is_some()))
-    }
-
     pub fn update_shader_settings(
         &mut self,
         rebuild_frames: bool,
@@ -1283,9 +1503,23 @@ impl EchoState {
         cx.notify();
     }
 
+    pub fn update_motion_settings(
+        &mut self,
+        f: impl FnOnce(&mut MotionSettings),
+        cx: &mut Context<Self>,
+    ) {
+        f(&mut self.motion_settings);
+        self.motion_settings.fluidness = self.motion_settings.fluidness.clamp(0.0, 1.5);
+        if let Ok(json) = serde_json::to_string(&self.motion_settings) {
+            let _ = self.services.store.set_setting("motion_settings", &json);
+        }
+        cx.notify();
+    }
+
     pub fn reset_shader_settings(&mut self, cx: &mut Context<Self>) {
         self.shader_settings = ShaderSettings::default();
         self.lyrics_settings = LyricsSettings::default();
+        self.motion_settings = MotionSettings::default();
         self.crossfade_enabled = false;
         self.crossfade_intensity = 0.50;
         let _ = self.services.store.set_setting("crossfade_enabled", "0");
@@ -1300,11 +1534,14 @@ impl EchoState {
         if let Ok(json) = serde_json::to_string(&self.lyrics_settings) {
             let _ = self.services.store.set_setting("lyrics_settings", &json);
         }
+        if let Ok(json) = serde_json::to_string(&self.motion_settings) {
+            let _ = self.services.store.set_setting("motion_settings", &json);
+        }
         self.shader_transition_gen = self.shader_transition_gen.wrapping_add(1);
         self.schedule_shader_rebuild(cx);
         self.sync_ambient_timer(cx);
         self.sync_lyrics_timer(cx);
-        self.show_toast("Reset shader, lyrics, and audio settings", cx);
+        self.show_toast("Reset motion, shader, lyrics, and audio settings", cx);
     }
 
     pub fn export_preferences_json(&self) -> String {
@@ -1312,6 +1549,7 @@ impl EchoState {
             ui_scale: self.ui_scale,
             lyrics_settings: self.lyrics_settings.clone(),
             shader_settings: self.shader_settings,
+            motion_settings: self.motion_settings,
             crossfade_enabled: self.crossfade_enabled,
             crossfade_intensity: self.crossfade_intensity,
         };
@@ -1327,6 +1565,8 @@ impl EchoState {
         self.ui_scale = scale;
         self.lyrics_settings = parsed.lyrics_settings;
         self.shader_settings = parsed.shader_settings;
+        self.motion_settings = parsed.motion_settings;
+        self.motion_settings.fluidness = self.motion_settings.fluidness.clamp(0.0, 1.5);
         self.crossfade_enabled = parsed.crossfade_enabled;
         self.crossfade_intensity = parsed.crossfade_intensity.clamp(0.10, 1.00);
         let _ = self.services.store.set_setting("ui_scale", &format!("{scale:.2}"));
@@ -1347,6 +1587,9 @@ impl EchoState {
         }
         if let Ok(json) = serde_json::to_string(&self.shader_settings) {
             let _ = self.services.store.set_setting("shader_settings", &json);
+        }
+        if let Ok(json) = serde_json::to_string(&self.motion_settings) {
+            let _ = self.services.store.set_setting("motion_settings", &json);
         }
         self.shader_transition_gen = self.shader_transition_gen.wrapping_add(1);
         self.schedule_shader_rebuild(cx);
@@ -1532,7 +1775,6 @@ impl EchoState {
         self.duration_ms = u64::from(track.duration_secs) * 1000;
         self.last_progress_instant = crossfade_in.then(Instant::now);
         self.active_cover_hi = None;
-        self.active_cover_blurred_frames = None;
         self.active_cover_source = None;
         self.active_cover_luminance = 0.0;
 
@@ -1550,8 +1792,54 @@ impl EchoState {
         let duration_secs = track.duration_secs;
         let thumb_url = track.thumbnail_url.clone();
         let vid_for_next = track.id.clone();
+        let needs_meta =
+            track.year.is_none() || track.album_id.is_none() || track.artist_id.is_none();
+        let known_album_id = track.album_id.clone();
 
         self.fetch_lyrics_for_track(&track, false, cx);
+
+        if needs_meta {
+            let ytm_meta = ytm.clone();
+            let rt_meta = rt.clone();
+            let vid_meta = track.id.clone();
+            let vid_meta_cb = vid_meta.clone();
+            self.spawn_tokio(
+                rt_meta,
+                async move {
+                    ytm_meta
+                        .fetch_track_metadata(&vid_meta, known_album_id.as_deref())
+                        .await
+                },
+                cx,
+                move |state, meta, cx| {
+                    if let Some(idx) = state.queue.current_index
+                        && let Some(active) = state.queue.tracks.get_mut(idx)
+                        && active.id == vid_meta_cb
+                    {
+                        let mut changed = false;
+                        if active.album.is_none() && meta.album.is_some() {
+                            active.album = meta.album;
+                            changed = true;
+                        }
+                        if active.album_id.is_none() && meta.album_id.is_some() {
+                            active.album_id = meta.album_id;
+                            changed = true;
+                        }
+                        if active.artist_id.is_none() && meta.artist_id.is_some() {
+                            active.artist_id = meta.artist_id;
+                            changed = true;
+                        }
+                        if active.year.is_none() && meta.year.is_some() {
+                            active.year = meta.year;
+                            changed = true;
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                    }
+                },
+            );
+        }
 
         self.spawn_tokio(
             rt,
@@ -1638,11 +1926,31 @@ impl EchoState {
                     && state.active_playback_seq == seq
                 {
                     state.active_cover_hi = Some(artwork.hi_res);
-                    state.active_cover_blurred_frames = Some(artwork.blurred_frames);
+                    state.prev_cover_blurred_frames =
+                        state.active_cover_blurred_frames.replace(artwork.blurred_frames);
                     state.active_cover_source = Some(artwork.source_img);
                     state.active_cover_luminance = artwork.cover_luminance;
                     state.ambient_palette = artwork.palette;
                     state.shader_transition_gen = state.shader_transition_gen.wrapping_add(1);
+                    let trans_gen = state.shader_transition_gen;
+                    let trans_ms = state
+                        .shader_settings
+                        .transition_duration_ms
+                        .clamp(150, 2500) as u64;
+                    if state.prev_cover_blurred_frames.is_some() {
+                        state._prev_cover_clear_task = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(trans_ms + 120))
+                                .await;
+                            let _ = this.update(cx, |s, _| {
+                                if s.shader_transition_gen == trans_gen {
+                                    s.prev_cover_blurred_frames = None;
+                                }
+                            });
+                        }));
+                    } else {
+                        state._prev_cover_clear_task = None;
+                    }
                     state.image_version = state.image_version.wrapping_add(1);
                     state.sync_ambient_timer(cx);
                     cx.notify();
@@ -1701,8 +2009,12 @@ impl EchoState {
         );
     }
 
+    pub fn ambient_timer_active(&self) -> bool {
+        self.ambient_task.is_some()
+    }
+
     fn sync_lyrics_timer(&mut self, cx: &mut Context<Self>) {
-        if !self.is_playing {
+        if !self.is_playing || self.ambient_task.is_some() {
             self.lyrics_tick_task = None;
             return;
         }
@@ -1720,7 +2032,7 @@ impl EchoState {
                 cx.background_executor().timer(interval).await;
                 let keep_going = this
                     .update(cx, |state, cx| {
-                        if !state.is_playing {
+                        if !state.is_playing || state.ambient_task.is_some() {
                             return false;
                         }
                         cx.notify();
@@ -1742,12 +2054,16 @@ impl EchoState {
         let allow_focus = !self.shader_settings.pause_when_inactive || self.window_focused;
         let should_run = active_surface && allow_focus;
         if !should_run {
-            self.ambient_task = None;
+            let was_some = self.ambient_task.take().is_some();
+            if was_some {
+                self.sync_lyrics_timer(cx);
+            }
             return;
         }
         if self.ambient_task.is_some() {
             return;
         }
+        self.lyrics_tick_task = None;
         self.ambient_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -1862,6 +2178,43 @@ impl EchoState {
         }
     }
 
+    fn prefetch_live_search_images(&self, res: &SearchResults, cx: &mut Context<Self>) {
+        let mut count = 0usize;
+        for t in res.songs.iter().take(2) {
+            if let Some(url) = &t.thumbnail_url {
+                self.ensure_image(url, 160, cx);
+            }
+            count += 1;
+        }
+        if let Some(alb) = res.albums.iter().find(|a| !a.is_playlist) {
+            if let Some(url) = &alb.thumbnail_url {
+                self.ensure_image(url, 160, cx);
+            }
+            count += 1;
+        }
+        if let Some(pl) = res.albums.iter().find(|a| a.is_playlist) {
+            if let Some(url) = &pl.thumbnail_url {
+                self.ensure_image(url, 160, cx);
+            }
+            count += 1;
+        }
+        if let Some(art) = res.artists.first() {
+            if let Some(url) = &art.thumbnail_url {
+                self.ensure_image(url, 160, cx);
+            }
+            count += 1;
+        }
+        for t in res.songs.iter().skip(2) {
+            if count >= 6 {
+                break;
+            }
+            if let Some(url) = &t.thumbnail_url {
+                self.ensure_image(url, 160, cx);
+            }
+            count += 1;
+        }
+    }
+
     fn prefetch_search_result_images(&self, res: &SearchResults, cx: &mut Context<Self>) {
         for t in &res.songs {
             if let Some(url) = &t.thumbnail_url {
@@ -1928,7 +2281,9 @@ mod tests {
             id: id.to_string(),
             title: format!("Title {id}"),
             artist: "Artist".to_string(),
+            artist_id: None,
             album: None,
+            album_id: None,
             year: None,
             duration_secs: 180,
             thumbnail_url: None,

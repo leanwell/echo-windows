@@ -2,7 +2,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Entity, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
     Pixels, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, Window, div, img,
-    px, relative,
+    px, relative, svg,
 };
 
 use crate::models::{AlbumItem, ArtistItem, LoadState, Route, Track, format_duration};
@@ -38,7 +38,13 @@ pub fn render_dashboard(
     window: &Window,
     cx: &mut App,
 ) -> AnyElement {
-    let route = state_entity.read(cx).route.clone();
+    let route = {
+        let state = state_entity.read(cx);
+        match &state.route {
+            Route::Expanded(_) => state.previous_dashboard_route.clone(),
+            other => other.clone(),
+        }
+    };
     let vp_w = window.viewport_size().width;
     match route {
         Route::Home => render_home(
@@ -67,13 +73,16 @@ pub fn render_dashboard(
         ),
         Route::Search => render_search(
             state_entity,
+            vp_w,
             handles,
             hover_state,
             on_hover_card,
             on_open_menu,
             cx,
         ),
-        Route::CollectionDetail(album) => render_collection_detail(state_entity, album, cx),
+        Route::CollectionDetail(album) => {
+            render_collection_detail(state_entity, vp_w, album, on_open_menu, cx)
+        }
         Route::Expanded(_) => div().into_any_element(),
     }
 }
@@ -133,12 +142,18 @@ fn render_home(
         }
     };
 
+    let pad_x = if f32::from(viewport_width) < 700.0 {
+        px(16.0)
+    } else {
+        s(33.0, scale)
+    };
+
     div()
         .id("home-scroll")
         .flex_1()
         .w_full()
         .overflow_y_scroll()
-        .px(s(33.0, scale))
+        .px(pad_x)
         .py(s(28.0, scale))
         .flex()
         .flex_col()
@@ -219,12 +234,18 @@ fn render_discover(
         }
     };
 
+    let pad_x = if f32::from(viewport_width) < 700.0 {
+        px(16.0)
+    } else {
+        s(33.0, scale)
+    };
+
     div()
         .id("discover-scroll")
         .flex_1()
         .w_full()
         .overflow_y_scroll()
-        .px(s(33.0, scale))
+        .px(pad_x)
         .py(s(28.0, scale))
         .flex()
         .flex_col()
@@ -283,12 +304,18 @@ fn render_saved(
         SectionStatus::Ready(cards)
     };
 
+    let pad_x = if f32::from(viewport_width) < 700.0 {
+        px(16.0)
+    } else {
+        s(33.0, scale)
+    };
+
     div()
         .id("saved-scroll")
         .flex_1()
         .w_full()
         .overflow_y_scroll()
-        .px(s(33.0, scale))
+        .px(pad_x)
         .py(s(28.0, scale))
         .flex()
         .flex_col()
@@ -316,6 +343,7 @@ fn render_saved(
 
 fn render_search(
     state_entity: &Entity<EchoState>,
+    viewport_width: Pixels,
     handles: &DashboardScrollHandles,
     hover_state: &CardHoverState,
     on_hover_card: &HoverCardFn,
@@ -413,6 +441,7 @@ fn render_search(
                             idx,
                             track,
                             true,
+                            &on_open_menu,
                             scale,
                             cx,
                         )
@@ -481,25 +510,42 @@ fn render_search(
         }
     };
 
+    let vp_w_f = f32::from(viewport_width);
+    let compact = vp_w_f < 680.0;
+    let pad_x = if vp_w_f < 700.0 {
+        px(16.0)
+    } else {
+        s(33.0, scale)
+    };
+
     div()
         .id("search-scroll")
         .flex_1()
         .w_full()
         .overflow_y_scroll()
-        .px(s(33.0, scale))
+        .px(pad_x)
         .py(s(28.0, scale))
         .flex()
         .flex_col()
         .gap(s(24.0, scale))
         .child(
             div()
+                .w_full()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(s(12.0, scale))
                 .child(
                     div()
-                        .text_size(s(30.0, scale))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(if compact {
+                            s(22.0, scale)
+                        } else {
+                            s(30.0, scale)
+                        })
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme::text_primary())
                         .child(if query.is_empty() {
@@ -508,18 +554,29 @@ fn render_search(
                             format!("Results for \"{query}\"")
                         }),
                 )
-                .child(
-                    div()
+                .child({
+                    let btn = div()
                         .id("search-back-btn")
-                        .px(s(16.0, scale))
-                        .py(s(8.0, scale))
+                        .flex_none()
+                        .px(if compact {
+                            s(12.0, scale)
+                        } else {
+                            s(16.0, scale)
+                        })
+                        .py(if compact {
+                            s(6.0, scale)
+                        } else {
+                            s(8.0, scale)
+                        })
                         .rounded(s(18.0, scale))
-                        .bg(theme::glass_surface())
                         .border_1()
                         .border_color(theme::glass_border())
-                        .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
                         .cursor_pointer()
-                        .text_size(s(14.0, scale))
+                        .text_size(if compact {
+                            s(12.5, scale)
+                        } else {
+                            s(14.0, scale)
+                        })
                         .text_color(theme::text_primary())
                         .on_click({
                             let entity = state_entity.clone();
@@ -531,8 +588,14 @@ fn render_search(
                                 });
                             }
                         })
-                        .child("Close Search"),
-                ),
+                        .child("Close Search");
+                    theme::apply_smooth_hover(
+                        btn,
+                        "search-back-btn",
+                        theme::glass_surface(),
+                        theme::glass_surface_hover(),
+                    )
+                }),
         )
         .child(body)
         .into_any_element()
@@ -540,7 +603,9 @@ fn render_search(
 
 fn render_collection_detail(
     state_entity: &Entity<EchoState>,
+    viewport_width: Pixels,
     album: AlbumItem,
+    on_open_menu: OpenContextMenuFn,
     cx: &mut App,
 ) -> AnyElement {
     let state = state_entity.read(cx);
@@ -624,6 +689,7 @@ fn render_collection_detail(
                             idx,
                             track,
                             false,
+                            &on_open_menu,
                             scale,
                             cx,
                         )
@@ -634,13 +700,25 @@ fn render_collection_detail(
     };
 
     let play_all_tracks = state.collection_tracks.as_loaded().cloned();
+    let vp_w_f = f32::from(viewport_width);
+    let compact_header = vp_w_f < 680.0;
+    let pad_x = if vp_w_f < 700.0 {
+        px(16.0)
+    } else {
+        s(33.0, scale)
+    };
+    let header_cover = if compact_header {
+        s(150.0, scale)
+    } else {
+        s(180.0, scale)
+    };
 
     div()
         .id("collection-detail-scroll")
         .flex_1()
         .w_full()
         .overflow_y_scroll()
-        .px(s(33.0, scale))
+        .px(pad_x)
         .py(s(28.0, scale))
         .flex()
         .flex_col()
@@ -648,12 +726,13 @@ fn render_collection_detail(
         .child(
             div()
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap(s(24.0, scale))
+                .when(compact_header, |el| el.flex_col().items_start())
+                .when(!compact_header, |el| el.flex_row().items_center())
+                .gap(s(20.0, scale))
                 .child(
                     div()
-                        .size(s(180.0, scale))
+                        .flex_none()
+                        .size(header_cover)
                         .rounded(s(12.0, scale))
                         .bg(theme::glass_surface())
                         .border_1()
@@ -665,12 +744,18 @@ fn render_collection_detail(
                 )
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(s(10.0, scale))
                         .child(
                             div()
-                                .text_size(s(32.0, scale))
+                                .text_size(if compact_header {
+                                    s(24.0, scale)
+                                } else {
+                                    s(32.0, scale)
+                                })
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(theme::text_primary())
                                 .child(album.title.clone()),
@@ -689,45 +774,46 @@ fn render_collection_detail(
                                 .gap(s(12.0, scale))
                                 .mt(s(6.0, scale))
                                 .when_some(play_all_tracks, |row, tracks| {
-                                    row.child(
-                                        div()
-                                            .id("collection-play-all")
-                                            .px(s(18.0, scale))
-                                            .py(s(9.0, scale))
-                                            .rounded(s(20.0, scale))
-                                            .bg(theme::active_pill())
-                                            .border_1()
-                                            .border_color(theme::glass_border())
-                                            .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
-                                            .cursor_pointer()
-                                            .text_size(s(14.0, scale))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::text_primary())
-                                            .on_click({
-                                                let entity = state_entity.clone();
-                                                move |_, _, cx| {
-                                                    entity.update(cx, |s, cx| {
-                                                        s.play_tracks_at(tracks.clone(), 0, cx);
-                                                    });
-                                                }
-                                            })
-                                            .child("Play All"),
-                                    )
+                                    let btn = div()
+                                        .id("collection-play-all")
+                                        .px(s(18.0, scale))
+                                        .py(s(9.0, scale))
+                                        .rounded(s(20.0, scale))
+                                        .border_1()
+                                        .border_color(theme::glass_border())
+                                        .cursor_pointer()
+                                        .text_size(s(14.0, scale))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_primary())
+                                        .on_click({
+                                            let entity = state_entity.clone();
+                                            move |_, _, cx| {
+                                                entity.update(cx, |s, cx| {
+                                                    s.play_tracks_at(tracks.clone(), 0, cx);
+                                                });
+                                            }
+                                        })
+                                        .child("Play All");
+                                    row.child(theme::apply_smooth_hover(
+                                        btn,
+                                        "collection-play-all",
+                                        theme::active_pill(),
+                                        theme::glass_surface_hover(),
+                                    ))
                                 })
-                                .child(
-                                    div()
+                                .child({
+                                    let base_bg = if is_saved {
+                                        theme::active_pill()
+                                    } else {
+                                        theme::glass_surface()
+                                    };
+                                    let btn = div()
                                         .id("collection-save-album")
                                         .px(s(18.0, scale))
                                         .py(s(9.0, scale))
                                         .rounded(s(20.0, scale))
-                                        .bg(if is_saved {
-                                            theme::active_pill()
-                                        } else {
-                                            theme::glass_surface()
-                                        })
                                         .border_1()
                                         .border_color(theme::glass_border())
-                                        .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
                                         .cursor_pointer()
                                         .text_size(s(14.0, scale))
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -741,18 +827,22 @@ fn render_collection_detail(
                                                 });
                                             }
                                         })
-                                        .child(if is_saved { "Saved" } else { "Save" }),
-                                )
-                                .child(
-                                    div()
+                                        .child(if is_saved { "Saved" } else { "Save" });
+                                    theme::apply_smooth_hover(
+                                        btn,
+                                        "collection-save-album",
+                                        base_bg,
+                                        theme::glass_surface_hover(),
+                                    )
+                                })
+                                .child({
+                                    let btn = div()
                                         .id("collection-back")
                                         .px(s(16.0, scale))
                                         .py(s(9.0, scale))
                                         .rounded(s(20.0, scale))
-                                        .bg(theme::glass_surface())
                                         .border_1()
                                         .border_color(theme::glass_border())
-                                        .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
                                         .cursor_pointer()
                                         .text_size(s(14.0, scale))
                                         .text_color(theme::text_secondary())
@@ -765,8 +855,14 @@ fn render_collection_detail(
                                                 });
                                             }
                                         })
-                                        .child("Back"),
-                                ),
+                                        .child("Back");
+                                    theme::apply_smooth_hover(
+                                        btn,
+                                        "collection-back",
+                                        theme::glass_surface(),
+                                        theme::glass_surface_hover(),
+                                    )
+                                }),
                         ),
                 ),
         )
@@ -935,6 +1031,7 @@ fn render_track_row(
     idx: usize,
     track: &Track,
     play_as_radio: bool,
+    on_open_menu: &OpenContextMenuFn,
     scale: f32,
     cx: &App,
 ) -> impl IntoElement {
@@ -949,26 +1046,64 @@ fn render_track_row(
     let track_single = track.clone();
     let track_save = track.clone();
     let track_queue = track.clone();
+    let track_menu = track.clone();
+    let menu_cb = on_open_menu.clone();
+    let menu_entity = state_entity.clone();
 
-    div()
-        .id(SharedString::from(format!("{prefix}-{idx}-{}", track.id)))
+    let row_id = format!("{prefix}-{idx}-{}", track.id);
+    let base_bg = if is_current {
+        theme::active_pill()
+    } else {
+        theme::glass_surface()
+    };
+
+    let row = div()
+        .id(SharedString::from(row_id.clone()))
         .h(s(70.0, scale))
         .w_full()
         .px(s(14.0, scale))
         .rounded(s(8.0, scale))
-        .bg(if is_current {
-            theme::active_pill()
-        } else {
-            theme::glass_surface()
-        })
         .border_1()
         .border_color(theme::glass_border())
-        .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
         .cursor_pointer()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
+        .gap(s(10.0, scale))
+        .on_mouse_down(gpui::MouseButton::Right, move |event, _, cx| {
+            cx.stop_propagation();
+            let q_entity = menu_entity.clone();
+            let q_track = track_menu.clone();
+            let s_entity = menu_entity.clone();
+            let s_track = track_menu.clone();
+            menu_cb(
+                ContextMenuRequest {
+                    title: track_menu.title.clone(),
+                    position: event.position,
+                    items: vec![
+                        ContextMenuItem {
+                            label: "Add to Queue".into(),
+                            on_click: Box::new(move |cx| {
+                                q_entity.update(cx, |s, cx| s.enqueue_track(q_track.clone(), cx));
+                            }),
+                        },
+                        ContextMenuItem {
+                            label: if is_saved {
+                                "Remove from Saved".into()
+                            } else {
+                                "Save Song".into()
+                            },
+                            on_click: Box::new(move |cx| {
+                                s_entity
+                                    .update(cx, |s, cx| s.toggle_save_track(s_track.clone(), cx));
+                            }),
+                        },
+                    ],
+                },
+                cx,
+            );
+        })
         .on_click({
             let entity = state_entity.clone();
             move |_, _, cx| {
@@ -980,14 +1115,16 @@ fn render_track_row(
                     entity.update(cx, |s, cx| s.play_tracks_at(tracks_vec.clone(), idx, cx));
                 }
             }
-        })
+        });
+    theme::apply_smooth_hover(row, row_id, base_bg, theme::glass_surface_hover())
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(s(14.0, scale))
+                .gap(s(12.0, scale))
                 .flex_1()
+                .min_w_0()
                 .overflow_hidden()
                 .child(
                     div()
@@ -1002,13 +1139,15 @@ fn render_track_row(
                 )
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(0.0))
                         .overflow_hidden()
                         .child(
                             div()
-                                .text_size(s(18.0, scale))
+                                .text_size(s(16.0, scale))
                                 .line_height(relative(1.15))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::text_primary())
@@ -1017,7 +1156,7 @@ fn render_track_row(
                         )
                         .child(
                             div()
-                                .text_size(s(14.0, scale))
+                                .text_size(s(13.0, scale))
                                 .line_height(relative(1.15))
                                 .text_color(theme::text_secondary())
                                 .truncate()
@@ -1027,22 +1166,25 @@ fn render_track_row(
         )
         .child(
             div()
+                .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(s(10.0, scale))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{prefix}-queue-{idx}")))
-                        .px(s(10.0, scale))
-                        .py(s(5.0, scale))
-                        .rounded(s(14.0, scale))
+                .gap(s(8.0, scale))
+                .child({
+                    let q_id = format!("{prefix}-queue-{idx}");
+                    let btn = div()
+                        .id(SharedString::from(q_id.clone()))
+                        .size(s(32.0, scale))
+                        .rounded(s(16.0, scale))
                         .bg(theme::glass_surface())
                         .border_1()
                         .border_color(theme::glass_border())
-                        .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
-                        .text_size(s(12.0, scale))
-                        .text_color(theme::text_secondary())
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(move |_, cx| theme::TooltipPill::build("Add to Queue", scale, cx))
                         .on_click({
                             let entity = state_entity.clone();
                             move |_, _, cx| {
@@ -1051,25 +1193,34 @@ fn render_track_row(
                                     s.enqueue_track(track_queue.clone(), cx);
                                 });
                             }
-                        })
-                        .child("+ Queue"),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{prefix}-save-{idx}")))
-                        .px(s(12.0, scale))
-                        .py(s(5.0, scale))
-                        .rounded(s(14.0, scale))
-                        .bg(if is_saved {
-                            theme::active_pill()
-                        } else {
-                            theme::glass_surface()
-                        })
+                        });
+                    theme::with_smooth_hover(btn, q_id, theme::glass_surface_hover(), s(16.0, scale))
+                        .child(
+                            svg()
+                                .path("icons/queue-add.svg")
+                                .size(s(16.0, scale))
+                                .text_color(theme::text_primary()),
+                        )
+                })
+                .child({
+                    let s_id = format!("{prefix}-save-{idx}");
+                    let btn = div()
+                        .id(SharedString::from(s_id.clone()))
+                        .size(s(32.0, scale))
+                        .rounded(s(16.0, scale))
                         .border_1()
                         .border_color(theme::glass_border())
-                        .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
-                        .text_size(s(12.0, scale))
-                        .text_color(theme::text_primary())
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(move |_, cx| {
+                            theme::TooltipPill::build(
+                                if is_saved { "Saved" } else { "Save" },
+                                scale,
+                                cx,
+                            )
+                        })
                         .on_click({
                             let entity = state_entity.clone();
                             move |_, _, cx| {
@@ -1078,12 +1229,30 @@ fn render_track_row(
                                     s.toggle_save_track(track_save.clone(), cx);
                                 });
                             }
-                        })
-                        .child(if is_saved { "Saved" } else { "Save" }),
-                )
+                        });
+                    theme::apply_smooth_button_bg(
+                        btn,
+                        s_id,
+                        is_saved,
+                        theme::glass_surface(),
+                        theme::active_pill(),
+                        theme::glass_surface_hover(),
+                    )
+                        .child(
+                            svg()
+                                .path(if is_saved {
+                                    "icons/save-filled.svg"
+                                } else {
+                                    "icons/save.svg"
+                                })
+                                .size(s(16.0, scale))
+                                .text_color(theme::text_primary()),
+                        )
+                })
                 .child(
                     div()
-                        .text_size(s(14.0, scale))
+                        .flex_none()
+                        .text_size(s(13.0, scale))
                         .text_color(theme::text_muted())
                         .child(format_duration(track.duration_secs)),
                 ),

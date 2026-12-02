@@ -75,6 +75,26 @@ const ASSETS: &[(&str, &[u8])] = &[
         "icons/fullscreen-exit.svg",
         include_bytes!("../assets/icons/fullscreen-exit.svg"),
     ),
+    (
+        "icons/check.svg",
+        include_bytes!("../assets/icons/check.svg"),
+    ),
+    (
+        "icons/lyrics.svg",
+        include_bytes!("../assets/icons/lyrics.svg"),
+    ),
+    (
+        "icons/queue-add.svg",
+        include_bytes!("../assets/icons/queue-add.svg"),
+    ),
+    (
+        "icons/chevron-up.svg",
+        include_bytes!("../assets/icons/chevron-up.svg"),
+    ),
+    (
+        "icons/copyright.svg",
+        include_bytes!("../assets/icons/copyright.svg"),
+    ),
 ];
 
 impl AssetSource for EchoAssets {

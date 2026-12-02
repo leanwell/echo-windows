@@ -3,6 +3,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,6 +20,7 @@ use crate::models::{AlbumItem, AmbientPalette, LyricsData, ShaderSettings, Track
 
 const MAX_MEMORY_IMAGES: usize = 256;
 const MAX_DISK_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+static PRUNE_WRITE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 pub struct LocalStore {
     conn: Mutex<Connection>,
@@ -279,7 +281,15 @@ impl ImageCache {
         }
         let downloaded = resp.bytes().await.ok()?.to_vec();
         let _ = tokio::fs::write(&disk_path, &downloaded).await;
-        prune_disk_cache(&self.disk_dir, MAX_DISK_IMAGE_BYTES);
+        if PRUNE_WRITE_COUNTER
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(24)
+        {
+            let dir = self.disk_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                prune_disk_cache(&dir, MAX_DISK_IMAGE_BYTES);
+            });
+        }
         Some(downloaded)
     }
 
@@ -681,7 +691,9 @@ mod tests {
             id: "vid123".to_string(),
             title: "Test Song".to_string(),
             artist: "Test Artist".to_string(),
+            artist_id: Some("art123".to_string()),
             album: Some("Test Album".to_string()),
+            album_id: Some("alb123".to_string()),
             year: Some("2025".to_string()),
             duration_secs: 210,
             thumbnail_url: None,

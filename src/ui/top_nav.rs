@@ -1,14 +1,12 @@
-use std::time::Duration;
-
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, App, Entity, ImageSource, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, Resource, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage as _, Window, div, ease_out_quint, img, px, svg,
+    App, Entity, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement, Resource,
+    StatefulInteractiveElement, Styled, StyledImage as _, Window, div, img, px, svg,
 };
 
 use crate::models::Route;
 use crate::state::EchoState;
+use crate::ui::motion::{self, MotionProfile};
 use crate::ui::text_input::SearchInput;
 use crate::ui::theme::{self, s, sf};
 
@@ -17,10 +15,7 @@ pub fn render_top_nav(
     state_entity: &Entity<EchoState>,
     search_input: &Entity<SearchInput>,
     settings_open: bool,
-    nav_prev_idx: usize,
-    nav_anim_gen: u64,
-    search_closing: bool,
-    search_anim_gen: u64,
+    frosted_opacity: f32,
     on_toggle_settings: impl Fn(&mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
@@ -38,38 +33,84 @@ pub fn render_top_nav(
         _ => None,
     };
     let search_open = state.search_open;
+    let search_t = motion::spring_initial(
+        "nav-search-open",
+        0.0,
+        if search_open { 1.0 } else { 0.0 },
+        MotionProfile::Panel,
+    )
+    .clamp(0.0, 1.0);
+    let show_search_input = search_open || search_t > 0.01;
     let frosted_backdrop = state.frosted_backdrop.clone();
-    let shader_visible = state.shader_visible();
     let viewport = window.viewport_size();
+    let vp_w = f32::from(viewport.width);
+    let vp_h = f32::from(viewport.height);
 
-    let tab_w = sf(84.0, scale);
-    let tab_gap = sf(8.0, scale);
-    let tab_h = s(44.0, scale);
-    let tab_r = s(22.0, scale);
+    let is_compact = vp_w < 780.0;
+    let is_narrow = vp_w < 600.0;
+    let hide_logo = show_search_input && vp_w < 740.0;
+
+    let nav_h = px(theme::top_nav_height_px(vp_h, scale));
+    let nav_px = if is_narrow {
+        s(12.0, scale)
+    } else if is_compact {
+        s(20.0, scale)
+    } else {
+        s(33.0, scale)
+    };
+    let tab_w = if is_narrow {
+        sf(44.0, scale)
+    } else if is_compact {
+        sf(60.0, scale)
+    } else {
+        sf(84.0, scale)
+    };
+    let tab_gap = if is_narrow {
+        sf(4.0, scale)
+    } else {
+        sf(8.0, scale)
+    };
+    let tab_h_base = if vp_h < 620.0 || is_narrow {
+        38.0
+    } else {
+        44.0
+    };
+    let tab_h = s(tab_h_base, scale);
+    let tab_r = s(tab_h_base * 0.5, scale);
+    let logo_w = if is_compact {
+        s(90.0, scale)
+    } else {
+        s(123.0, scale)
+    };
+    let logo_h = if is_compact {
+        s(17.0, scale)
+    } else {
+        s(22.0, scale)
+    };
 
     div()
         .w_full()
-        .h(s(67.0, scale))
+        .h(nav_h)
         .relative()
-        .px(s(33.0, scale))
+        .px(nav_px)
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
+        .gap(s(8.0, scale))
         .border_b_1()
         .border_color(theme::glass_rim_border())
-        .shadow(vec![theme::subtle_nav_shadow(scale)])
         .child(theme::frosted_glass_layers(
             frosted_backdrop,
             viewport,
             false,
-            shader_visible,
+            frosted_opacity,
         ))
         .child(
             div()
                 .relative()
-                .flex_1()
-                .min_w_0()
+                .when(!hide_logo, |el| el.flex_1().min_w_0())
+                .when(hide_logo, |el| el.flex_none().w_0().overflow_hidden())
                 .flex()
                 .flex_row()
                 .items_center()
@@ -87,8 +128,8 @@ pub fn render_top_nav(
                         })
                         .child(
                             img(ImageSource::Resource(Resource::Embedded("logo.png".into())))
-                                .h(s(22.0, scale))
-                                .w(s(123.0, scale))
+                                .h(logo_h)
+                                .w(logo_w)
                                 .object_fit(ObjectFit::Contain),
                         ),
                 ),
@@ -102,28 +143,24 @@ pub fn render_top_nav(
                 .items_center()
                 .gap(px(tab_gap))
                 .when_some(active_tab_idx, |row, active_idx| {
-                    let from_x = (nav_prev_idx.min(2) as f32) * (tab_w + tab_gap);
-                    let to_x = (active_idx as f32) * (tab_w + tab_gap);
+                    let pill_pos = motion::spring(
+                        "nav-active-pill-idx",
+                        active_idx as f32,
+                        MotionProfile::Pill,
+                    );
+                    let pill_x = pill_pos * (tab_w + tab_gap);
                     row.child(
                         div()
                             .id("nav-active-pill")
                             .absolute()
                             .top_0()
+                            .left(px(pill_x))
                             .w(px(tab_w))
                             .h(tab_h)
                             .rounded(tab_r)
                             .bg(theme::active_pill())
                             .border_1()
-                            .border_color(theme::glass_rim_border())
-                            .with_animation(
-                                SharedString::from(format!("nav-pill-slide-{nav_anim_gen}")),
-                                Animation::new(Duration::from_millis(240))
-                                    .with_easing(ease_out_quint()),
-                                move |el, delta| {
-                                    let x = from_x + (to_x - from_x) * delta;
-                                    el.left(px(x))
-                                },
-                            ),
+                            .border_color(theme::glass_rim_border()),
                     )
                 })
                 .child(nav_tab_button(
@@ -170,9 +207,17 @@ pub fn render_top_nav(
                 .items_center()
                 .justify_end()
                 .gap(s(10.0, scale))
-                .when(search_open || search_closing, |el| {
-                    let target_w = sf(320.0, scale);
-                    let opening = search_open;
+                .when(show_search_input, |el| {
+                    let target_w = if hide_logo {
+                        let tabs_total = 3.0 * tab_w + 2.0 * tab_gap;
+                        let right_btns = sf(96.0, scale);
+                        let side_pad = if is_narrow { sf(24.0, scale) } else { sf(40.0, scale) };
+                        (vp_w - tabs_total - right_btns - side_pad - sf(24.0, scale))
+                            .clamp(120.0, sf(320.0, scale))
+                    } else {
+                        ((vp_w - 3.0 * tab_w - 2.0 * tab_gap) * 0.5 - sf(140.0, scale))
+                            .clamp(140.0, sf(320.0, scale))
+                    };
                     el.child(
                         div()
                             .id("nav-search-slide")
@@ -180,20 +225,13 @@ pub fn render_top_nav(
                             .flex()
                             .items_center()
                             .justify_end()
-                            .child(search_input.clone())
-                            .with_animation(
-                                SharedString::from(format!("search-open-{search_anim_gen}")),
-                                Animation::new(Duration::from_millis(220))
-                                    .with_easing(ease_out_quint()),
-                                move |anim_el, delta| {
-                                    let t = if opening { delta } else { 1.0 - delta };
-                                    anim_el.w(px(target_w * t)).opacity(t)
-                                },
-                            ),
+                            .w(px(target_w * search_t))
+                            .opacity(search_t)
+                            .child(search_input.clone()),
                     )
                 })
-                .child(
-                    div()
+                .child({
+                    let btn = div()
                         .id("nav-search-toggle")
                         .flex()
                         .items_center()
@@ -201,8 +239,6 @@ pub fn render_top_nav(
                         .flex_none()
                         .size(s(38.0, scale))
                         .rounded(s(19.0, scale))
-                        .when(search_open, |el| el.bg(theme::active_pill()))
-                        .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
                         .cursor_pointer()
                         .tooltip(move |_, cx| theme::TooltipPill::build("Search", scale, cx))
                         .on_click({
@@ -222,16 +258,24 @@ pub fn render_top_nav(
                                     input.read(cx).focus(window);
                                 }
                             }
-                        })
-                        .child(
-                            svg()
-                                .path("icons/search.svg")
-                                .size(s(22.0, scale))
-                                .text_color(theme::text_primary()),
-                        ),
-                )
-                .child(
-                    div()
+                        });
+                    theme::apply_smooth_button_bg(
+                        btn,
+                        "nav-search-toggle",
+                        search_open,
+                        theme::transparent(),
+                        theme::active_pill(),
+                        theme::glass_surface_hover(),
+                    )
+                    .child(
+                        svg()
+                            .path("icons/search.svg")
+                            .size(s(22.0, scale))
+                            .text_color(theme::text_primary()),
+                    )
+                })
+                .child({
+                    let btn = div()
                         .id("nav-settings-toggle")
                         .flex()
                         .items_center()
@@ -239,18 +283,24 @@ pub fn render_top_nav(
                         .flex_none()
                         .size(s(38.0, scale))
                         .rounded(s(19.0, scale))
-                        .when(settings_open, |el| el.bg(theme::active_pill()))
-                        .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
                         .cursor_pointer()
                         .tooltip(move |_, cx| theme::TooltipPill::build("Settings", scale, cx))
-                        .on_click(move |_, _, cx| on_toggle_settings(cx))
-                        .child(
-                            svg()
-                                .path("icons/settings.svg")
-                                .size(s(20.0, scale))
-                                .text_color(theme::text_primary()),
-                        ),
-                ),
+                        .on_click(move |_, _, cx| on_toggle_settings(cx));
+                    theme::apply_smooth_button_bg(
+                        btn,
+                        "nav-settings-toggle",
+                        settings_open,
+                        theme::transparent(),
+                        theme::active_pill(),
+                        theme::glass_surface_hover(),
+                    )
+                    .child(
+                        svg()
+                            .path("icons/settings.svg")
+                            .size(s(20.0, scale))
+                            .text_color(theme::text_primary()),
+                    )
+                }),
         )
 }
 
@@ -266,25 +316,23 @@ fn nav_tab_button(
     state: Entity<EchoState>,
     target: Route,
 ) -> impl IntoElement {
-    div()
+    let btn = div()
         .id(id)
-        .relative()
         .flex()
         .items_center()
         .justify_center()
         .w(px(tab_w))
         .h(tab_h)
         .rounded(tab_r)
-        .hover(|s_el| s_el.bg(theme::glass_surface_hover()))
         .cursor_pointer()
         .tooltip(move |_, cx| theme::TooltipPill::build(label, scale, cx))
         .on_click(move |_, _, cx| {
             state.update(cx, |s, cx| s.set_route(target.clone(), cx));
-        })
-        .child(
-            svg()
-                .path(icon_path)
-                .size(s(24.0, scale))
-                .text_color(theme::text_primary()),
-        )
+        });
+    theme::with_smooth_hover(btn, id, theme::glass_surface_hover(), tab_r).child(
+        svg()
+            .path(icon_path)
+            .size(s(24.0, scale))
+            .text_color(theme::text_primary()),
+    )
 }

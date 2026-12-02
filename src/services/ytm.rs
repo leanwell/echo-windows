@@ -26,6 +26,14 @@ pub struct ResolvedStream {
     pub release_year: Option<String>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct TrackMetadataEnrichment {
+    pub album: Option<String>,
+    pub album_id: Option<String>,
+    pub artist_id: Option<String>,
+    pub year: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 struct InnertubeSession {
     visitor_data: String,
@@ -180,6 +188,7 @@ impl YouTubeMusicService {
                 .music_album(id)
                 .await
                 .map_err(|e| YtmError::Request(e.to_string()))?;
+            let album_id_val = Some(album.id.clone());
             let album_name = Some(album.name.clone());
             let album_year = album.year.map(|y| y.to_string());
             let album_thumb = best_thumbnail(&album.cover);
@@ -191,6 +200,9 @@ impl YouTubeMusicService {
                     if mapped.album.is_none() {
                         mapped.album = album_name.clone();
                     }
+                    if mapped.album_id.is_none() {
+                        mapped.album_id = album_id_val.clone();
+                    }
                     if mapped.year.is_none() {
                         mapped.year = album_year.clone();
                     }
@@ -201,6 +213,91 @@ impl YouTubeMusicService {
                 })
                 .collect())
         }
+    }
+
+    pub async fn fetch_track_metadata(
+        &self,
+        video_id: &str,
+        known_album_id: Option<&str>,
+    ) -> TrackMetadataEnrichment {
+        let q = self.client.query();
+        let mut out = TrackMetadataEnrichment {
+            album_id: known_album_id.map(ToString::to_string),
+            ..Default::default()
+        };
+
+        if let Some(aid) = known_album_id
+            && let Ok(alb) = q.music_album(aid).await
+        {
+            out.album = Some(alb.name);
+            out.year = alb.year.map(|y| y.to_string());
+            out.artist_id = alb
+                .artist_id
+                .or_else(|| alb.artists.iter().find_map(|a| a.id.clone()));
+        }
+
+        if out.album_id.is_none() || out.artist_id.is_none() || out.year.is_none() {
+            if let Ok(details) = q.music_details(video_id).await {
+                if out.artist_id.is_none() {
+                    out.artist_id = details
+                        .track
+                        .artist_id
+                        .or_else(|| details.track.artists.iter().find_map(|a| a.id.clone()));
+                }
+                if let Some(alb) = details.track.album {
+                    if out.album.is_none() {
+                        out.album = Some(alb.name);
+                    }
+                    if out.album_id.is_none() {
+                        out.album_id = Some(alb.id);
+                    }
+                }
+            }
+
+            if out.year.is_none()
+                && let Some(aid) = out.album_id.as_deref()
+                && let Ok(alb) = q.music_album(aid).await
+            {
+                if out.album.is_none() {
+                    out.album = Some(alb.name);
+                }
+                out.year = alb.year.map(|y| y.to_string());
+                if out.artist_id.is_none() {
+                    out.artist_id = alb
+                        .artist_id
+                        .or_else(|| alb.artists.iter().find_map(|a| a.id.clone()));
+                }
+            }
+        }
+
+        if out.year.is_none()
+            && let Ok(vid) = q.video_details(video_id).await
+        {
+            out.year = vid
+                .publish_date
+                .map(|d| d.year().to_string())
+                .or_else(|| vid.publish_date_txt.as_deref().and_then(extract_year_anywhere));
+        }
+
+        out
+    }
+
+    pub async fn resolve_artist_by_name(&self, name: &str) -> Option<ArtistItem> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let res = self.client.query().music_search_artists(trimmed).await.ok()?;
+        res.items.items.into_iter().next().map(map_artist)
+    }
+
+    pub async fn resolve_album_by_query(&self, query: &str) -> Option<AlbumItem> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let res = self.client.query().music_search_albums(trimmed).await.ok()?;
+        res.items.items.into_iter().next().map(map_album)
     }
 
     pub async fn fetch_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>, YtmError> {
@@ -698,11 +795,21 @@ fn map_track(item: RpTrack) -> Track {
             .join(", ")
     };
 
+    let artist_id = item
+        .artist_id
+        .or_else(|| item.artists.iter().find_map(|a| a.id.clone()));
+    let (album, album_id) = match item.album {
+        Some(a) => (Some(a.name), Some(a.id)),
+        None => (None, None),
+    };
+
     Track {
         id: item.id,
         title: item.name,
         artist,
-        album: item.album.map(|a| a.name),
+        artist_id,
+        album,
+        album_id,
         year: None,
         duration_secs: item.duration.unwrap_or(0),
         thumbnail_url: best_thumbnail(&item.cover),
@@ -800,6 +907,12 @@ pub(crate) fn extract_year(date: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn extract_year_anywhere(text: &str) -> Option<String> {
+    text.split(|c: char| !c.is_ascii_digit())
+        .find(|tok| tok.len() == 4 && (tok.starts_with("19") || tok.starts_with("20")))
+        .map(ToString::to_string)
 }
 
 #[derive(Debug, Deserialize)]
