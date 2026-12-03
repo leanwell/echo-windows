@@ -11,13 +11,36 @@ use serde::Deserialize;
 
 use crate::error::LyricsError;
 use crate::models::{
-    LyricLine, LyricWord, LyricsData, LyricsSource, LyricsSourcePref, SyncKind,
+    LyricLine, LyricWord, LyricsData, LyricsSource, LyricsSourceAttemptStatus, LyricsSourcePref,
+    SyncKind,
 };
 use crate::services::storage::LocalStore;
+use crate::services::ytm::YouTubeMusicService;
+
+const LYRICS_CACHE_VERSION: &str = "v2";
+
+fn cache_key(video_id: &str) -> String {
+    format!("{LYRICS_CACHE_VERSION}:{video_id}")
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LyricsFetchOptions {
+    pub force_refresh: bool,
+    pub target_source: Option<LyricsSource>,
+    pub custom_title: Option<String>,
+    pub custom_artist: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LyricsFetchOutcome {
+    pub data: Option<LyricsData>,
+    pub attempts: Vec<(LyricsSource, LyricsSourceAttemptStatus)>,
+}
 
 pub struct LyricsService {
     client: Client,
     store: Arc<LocalStore>,
+    ytm: Arc<YouTubeMusicService>,
     negative_cache: Mutex<HashSet<String>>,
 }
 
@@ -48,8 +71,36 @@ struct LrclibResponse {
     plain_lyrics: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct NeteaseSearchResp {
+    result: Option<NeteaseSearchResult>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NeteaseSearchResult {
+    #[serde(default)]
+    songs: Vec<NeteaseSong>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NeteaseSong {
+    id: u64,
+    #[serde(default)]
+    duration: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct NeteaseLyricResp {
+    lrc: Option<NeteaseLrcBody>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NeteaseLrcBody {
+    lyric: Option<String>,
+}
+
 impl LyricsService {
-    pub fn new(store: Arc<LocalStore>) -> Self {
+    pub fn new(store: Arc<LocalStore>, ytm: Arc<YouTubeMusicService>) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(10))
             .user_agent("Echo/0.1 (Windows)")
@@ -59,19 +110,20 @@ impl LyricsService {
         Self {
             client,
             store,
+            ytm,
             negative_cache: Mutex::new(HashSet::new()),
         }
     }
 
-    pub async fn fetch_lyrics(
+    pub async fn fetch_lyrics_with_options(
         &self,
         video_id: &str,
         title: &str,
         artist: &str,
         duration_secs: u32,
         source_order: &[LyricsSourcePref],
-        force_refresh: bool,
-    ) -> Result<Option<LyricsData>, LyricsError> {
+        options: LyricsFetchOptions,
+    ) -> Result<LyricsFetchOutcome, LyricsError> {
         let is_enabled = |src: LyricsSource| -> bool {
             source_order
                 .iter()
@@ -79,58 +131,220 @@ impl LyricsService {
                 .is_none_or(|p| p.enabled)
         };
 
-        if !force_refresh {
-            if let Ok(Some(cached)) = self.store.get_cached_lyrics(video_id)
+        let search_title = options
+            .custom_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(title);
+        let search_artist = options
+            .custom_artist
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(artist);
+
+        if let Some(target_src) = options.target_source {
+            self.negative_cache.lock().remove(video_id);
+            let mut attempts = Vec::new();
+            match self
+                .fetch_from_source(target_src, video_id, search_title, search_artist, duration_secs)
+                .await
+            {
+                Ok(Some(data)) => {
+                    let _ = self.store.put_cached_lyrics(&cache_key(video_id), &data);
+                    attempts.push((target_src, LyricsSourceAttemptStatus::Found));
+                    return Ok(LyricsFetchOutcome {
+                        data: Some(data),
+                        attempts,
+                    });
+                }
+                Ok(None) => {
+                    attempts.push((target_src, LyricsSourceAttemptStatus::NotFound));
+                    return Ok(LyricsFetchOutcome {
+                        data: None,
+                        attempts,
+                    });
+                }
+                Err(err) => {
+                    attempts.push((target_src, LyricsSourceAttemptStatus::Error(err.to_string())));
+                    return Ok(LyricsFetchOutcome {
+                        data: None,
+                        attempts,
+                    });
+                }
+            }
+        }
+
+        if !options.force_refresh {
+            if let Ok(Some(cached)) = self.store.get_cached_lyrics(&cache_key(video_id))
                 && is_enabled(cached.source)
             {
-                return Ok(Some(cached));
+                return Ok(LyricsFetchOutcome {
+                    attempts: vec![(cached.source, LyricsSourceAttemptStatus::Found)],
+                    data: Some(cached),
+                });
             }
             if self.negative_cache.lock().contains(video_id) {
-                return Ok(None);
+                return Ok(LyricsFetchOutcome::default());
             }
         } else {
             self.negative_cache.lock().remove(video_id);
         }
 
-        let default_order = [
-            LyricsSourcePref {
-                source: LyricsSource::BetterLyricsUnison,
+        let default_order: Vec<LyricsSourcePref> = LyricsSource::all()
+            .into_iter()
+            .map(|source| LyricsSourcePref {
+                source,
                 enabled: true,
-            },
-            LyricsSourcePref {
-                source: LyricsSource::BetterLyricsApi,
-                enabled: true,
-            },
-            LyricsSourcePref {
-                source: LyricsSource::Lrclib,
-                enabled: true,
-            },
-        ];
+            })
+            .collect();
         let order = if source_order.is_empty() {
             &default_order[..]
         } else {
             source_order
         };
 
+        let mut attempts = Vec::with_capacity(order.len());
+        let mut last_err: Option<LyricsError> = None;
+
         for pref in order {
             if !pref.enabled {
+                attempts.push((pref.source, LyricsSourceAttemptStatus::Skipped));
                 continue;
             }
-            let fetched = match pref.source {
-                LyricsSource::BetterLyricsUnison => self.fetch_unison(video_id).await?,
-                LyricsSource::BetterLyricsApi => {
-                    self.fetch_better_lyrics_main(title, artist).await?
+            match self
+                .fetch_from_source(pref.source, video_id, search_title, search_artist, duration_secs)
+                .await
+            {
+                Ok(Some(data)) => {
+                    let _ = self.store.put_cached_lyrics(&cache_key(video_id), &data);
+                    attempts.push((pref.source, LyricsSourceAttemptStatus::Found));
+                    return Ok(LyricsFetchOutcome {
+                        data: Some(data),
+                        attempts,
+                    });
                 }
-                LyricsSource::Lrclib => self.fetch_lrclib(title, artist, duration_secs).await?,
-            };
-            if let Some(data) = fetched {
-                let _ = self.store.put_cached_lyrics(video_id, &data);
-                return Ok(Some(data));
+                Ok(None) => {
+                    attempts.push((pref.source, LyricsSourceAttemptStatus::NotFound));
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    attempts.push((pref.source, LyricsSourceAttemptStatus::Error(msg)));
+                    last_err = Some(err);
+                }
             }
         }
 
+        if attempts
+            .iter()
+            .all(|(_, st)| matches!(st, LyricsSourceAttemptStatus::Error(_) | LyricsSourceAttemptStatus::Skipped))
+            && let Some(err) = last_err
+        {
+            return Err(err);
+        }
+
         self.negative_cache.lock().insert(video_id.to_string());
-        Ok(None)
+        Ok(LyricsFetchOutcome {
+            data: None,
+            attempts,
+        })
+    }
+
+    async fn fetch_from_source(
+        &self,
+        source: LyricsSource,
+        video_id: &str,
+        title: &str,
+        artist: &str,
+        duration_secs: u32,
+    ) -> Result<Option<LyricsData>, LyricsError> {
+        match source {
+            LyricsSource::BetterLyricsUnison => self.fetch_unison(video_id).await,
+            LyricsSource::BetterLyricsApi => self.fetch_better_lyrics_main(title, artist).await,
+            LyricsSource::Lrclib => self.fetch_lrclib(title, artist, duration_secs).await,
+            LyricsSource::YouTubeMusic => self.fetch_ytm_native(video_id).await,
+            LyricsSource::NetEase => self.fetch_netease(title, artist, duration_secs).await,
+        }
+    }
+
+    async fn fetch_ytm_native(&self, video_id: &str) -> Result<Option<LyricsData>, LyricsError> {
+        let body = self
+            .ytm
+            .fetch_ytm_lyrics(video_id)
+            .await
+            .map_err(|e| LyricsError::Request(e.to_string()))?;
+        Ok(body.and_then(|raw| parse_plain(&raw, LyricsSource::YouTubeMusic)))
+    }
+
+    async fn fetch_netease(
+        &self,
+        title: &str,
+        artist: &str,
+        duration_secs: u32,
+    ) -> Result<Option<LyricsData>, LyricsError> {
+        let clean_title = clean_search_term(title);
+        let clean_artist = primary_artist(artist);
+        let query = format!("{clean_title} {clean_artist}").trim().to_string();
+        if query.is_empty() {
+            return Ok(None);
+        }
+
+        let resp = self
+            .client
+            .get("https://music.163.com/api/search/get/web")
+            .header(reqwest::header::REFERER, "https://music.163.com/")
+            .query(&[("s", query.as_str()), ("type", "1"), ("limit", "5")])
+            .send()
+            .await
+            .map_err(|e| LyricsError::Request(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+
+        let Ok(parsed) = resp.json::<NeteaseSearchResp>().await else {
+            return Ok(None);
+        };
+        let songs = parsed.result.map(|r| r.songs).unwrap_or_default();
+        if songs.is_empty() {
+            return Ok(None);
+        }
+
+        let target_ms = u64::from(duration_secs) * 1000;
+        let best_song = if target_ms > 0 {
+            songs
+                .iter()
+                .min_by_key(|s| s.duration.abs_diff(target_ms))
+                .unwrap_or(&songs[0])
+        } else {
+            &songs[0]
+        };
+        if target_ms > 0 && best_song.duration > 0 && best_song.duration.abs_diff(target_ms) > 25_000
+        {
+            return Ok(None);
+        }
+
+        let lyric_resp = self
+            .client
+            .get("https://music.163.com/api/song/lyric")
+            .header(reqwest::header::REFERER, "https://music.163.com/")
+            .query(&[
+                ("id", best_song.id.to_string()),
+                ("lv", "1".to_string()),
+                ("tv", "1".to_string()),
+            ])
+            .send()
+            .await
+            .map_err(|e| LyricsError::Request(e.to_string()))?;
+        if !lyric_resp.status().is_success() {
+            return Ok(None);
+        }
+
+        let body = lyric_resp
+            .text()
+            .await
+            .map_err(|e| LyricsError::Request(e.to_string()))?;
+        Ok(parse_netease_lyric_json(&body))
     }
 
     pub async fn enhance_lyrics(
@@ -388,11 +602,23 @@ impl LyricsService {
     }
 }
 
+pub fn parse_netease_lyric_json(raw: &str) -> Option<LyricsData> {
+    let parsed: NeteaseLyricResp = serde_json::from_str(raw).ok()?;
+    let lrc_text = parsed.lrc?.lyric?;
+    let trimmed = lrc_text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    parse_lrc(trimmed, LyricsSource::NetEase)
+        .or_else(|| parse_plain(trimmed, LyricsSource::NetEase))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TtmlSpanRole {
     Normal,
     TimedWord,
     Background,
+    BgTimedWord,
     Translation,
     Romanization,
     Skip,
@@ -421,12 +647,21 @@ pub fn parse_ttml(xml: &str, source: LyricsSource) -> Option<LyricsData> {
     reader.config_mut().trim_text(false);
 
     let mut lines: Vec<LyricLine> = Vec::new();
+    let mut explicit_end: Vec<bool> = Vec::new();
+    let mut div_agent_stack: Vec<Option<String>> = Vec::new();
+    let mut primary_agent: Option<String> = None;
+
     let mut current_line: Option<LyricLine> = None;
+    let mut current_has_explicit_end = false;
     let mut current_bg = String::new();
+    let mut current_bg_start: Option<u64> = None;
+    let mut current_bg_end: Option<u64> = None;
+    let mut current_bg_words: Vec<LyricWord> = Vec::new();
     let mut current_trans = String::new();
     let mut current_roman = String::new();
     let mut span_stack: Vec<TtmlSpanRole> = Vec::new();
     let mut word_stack: Vec<LyricWord> = Vec::new();
+    let mut bg_word_stack: Vec<LyricWord> = Vec::new();
     let mut has_word_sync = false;
     let mut buf = Vec::new();
 
@@ -435,10 +670,24 @@ pub fn parse_ttml(xml: &str, source: LyricsSource) -> Option<LyricsData> {
             Ok(Event::Start(ref e)) => {
                 let qname = e.name();
                 let name = local_name(qname.as_ref());
-                if name == "p" {
+                if name == "div" {
+                    let inherited = div_agent_stack.last().cloned().flatten();
+                    div_agent_stack.push(attr_value(e, "agent").or(inherited));
+                } else if name == "p" {
                     let begin = attr_value(e, "begin").and_then(|v| parse_ttml_time(&v));
                     let end = attr_value(e, "end").and_then(|v| parse_ttml_time(&v));
                     if let Some(start_ms) = begin {
+                        let agent = attr_value(e, "agent")
+                            .or_else(|| div_agent_stack.last().cloned().flatten());
+                        if let Some(ref ag) = agent
+                            && primary_agent.is_none()
+                        {
+                            primary_agent = Some(ag.clone());
+                        }
+                        let secondary_voice = agent
+                            .as_ref()
+                            .is_some_and(|ag| primary_agent.as_ref().is_some_and(|p| ag != p));
+                        current_has_explicit_end = end.is_some();
                         current_line = Some(LyricLine {
                             start_ms,
                             end_ms: end.unwrap_or(start_ms.saturating_add(4000)),
@@ -447,30 +696,52 @@ pub fn parse_ttml(xml: &str, source: LyricsSource) -> Option<LyricsData> {
                             background_text: None,
                             translation_text: None,
                             romanization_text: None,
+                            secondary_voice,
+                            background_start_ms: None,
+                            background_end_ms: None,
+                            background_words: Vec::new(),
                         });
                         current_bg.clear();
+                        current_bg_start = None;
+                        current_bg_end = None;
+                        current_bg_words.clear();
                         current_trans.clear();
                         current_roman.clear();
                         span_stack.clear();
                         word_stack.clear();
+                        bg_word_stack.clear();
                     }
                 } else if name == "span" && current_line.is_some() {
                     let role_attr = attr_value(e, "role");
                     let role = match role_attr.as_deref() {
-                        Some("x-bg") => TtmlSpanRole::Background,
+                        Some("x-bg") => {
+                            if let Some(b) = attr_value(e, "begin").and_then(|v| parse_ttml_time(&v))
+                            {
+                                current_bg_start = Some(
+                                    current_bg_start.map_or(b, |prev| prev.min(b)),
+                                );
+                            }
+                            if let Some(en) = attr_value(e, "end").and_then(|v| parse_ttml_time(&v))
+                            {
+                                current_bg_end = Some(
+                                    current_bg_end.map_or(en, |prev| prev.max(en)),
+                                );
+                            }
+                            TtmlSpanRole::Background
+                        }
                         Some("x-translation") | Some("x-trans") => TtmlSpanRole::Translation,
                         Some("x-roman") => TtmlSpanRole::Romanization,
                         _ => {
-                            let in_special = span_stack.iter().any(|r| {
+                            let in_non_vocal = span_stack.iter().any(|r| {
                                 matches!(
                                     r,
-                                    TtmlSpanRole::Background
-                                        | TtmlSpanRole::Translation
+                                    TtmlSpanRole::Translation
                                         | TtmlSpanRole::Romanization
                                         | TtmlSpanRole::Skip
                                 )
                             });
-                            if in_special {
+                            let in_bg = span_stack.contains(&TtmlSpanRole::Background);
+                            if in_non_vocal {
                                 TtmlSpanRole::Normal
                             } else if let Some(start_ms) =
                                 attr_value(e, "begin").and_then(|v| parse_ttml_time(&v))
@@ -478,13 +749,22 @@ pub fn parse_ttml(xml: &str, source: LyricsSource) -> Option<LyricsData> {
                                 let end_ms = attr_value(e, "end")
                                     .and_then(|v| parse_ttml_time(&v))
                                     .unwrap_or(start_ms.saturating_add(500));
-                                has_word_sync = true;
-                                word_stack.push(LyricWord {
-                                    start_ms,
-                                    end_ms,
-                                    text: String::new(),
-                                });
-                                TtmlSpanRole::TimedWord
+                                if in_bg {
+                                    bg_word_stack.push(LyricWord {
+                                        start_ms,
+                                        end_ms,
+                                        text: String::new(),
+                                    });
+                                    TtmlSpanRole::BgTimedWord
+                                } else {
+                                    has_word_sync = true;
+                                    word_stack.push(LyricWord {
+                                        start_ms,
+                                        end_ms,
+                                        text: String::new(),
+                                    });
+                                    TtmlSpanRole::TimedWord
+                                }
                             } else {
                                 TtmlSpanRole::Normal
                             }
@@ -505,6 +785,8 @@ pub fn parse_ttml(xml: &str, source: LyricsSource) -> Option<LyricsData> {
                         push_text_with_spacing(&mut current_trans, &text);
                     } else if span_stack.contains(&TtmlSpanRole::Romanization) {
                         push_text_with_spacing(&mut current_roman, &text);
+                    } else if let Some(bg_word) = bg_word_stack.last_mut() {
+                        bg_word.text.push_str(&text);
                     } else if span_stack.contains(&TtmlSpanRole::Background) {
                         push_text_with_spacing(&mut current_bg, &text);
                     } else if let Some(word) = word_stack.last_mut() {
@@ -517,7 +799,9 @@ pub fn parse_ttml(xml: &str, source: LyricsSource) -> Option<LyricsData> {
             Ok(Event::End(ref e)) => {
                 let qname = e.name();
                 let name = local_name(qname.as_ref());
-                if name == "span"
+                if name == "div" {
+                    div_agent_stack.pop();
+                } else if name == "span"
                     && let Some(role) = span_stack.pop()
                 {
                     if role == TtmlSpanRole::TimedWord
@@ -530,6 +814,16 @@ pub fn parse_ttml(xml: &str, source: LyricsSource) -> Option<LyricsData> {
                             push_text_with_spacing(&mut line.text, &word.text);
                             word.text = trimmed_word;
                             line.words.push(word);
+                        }
+                    } else if role == TtmlSpanRole::BgTimedWord
+                        && let Some(mut word) = bg_word_stack.pop()
+                    {
+                        let trimmed_word =
+                            word.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if !trimmed_word.is_empty() {
+                            push_text_with_spacing(&mut current_bg, &word.text);
+                            word.text = trimmed_word;
+                            current_bg_words.push(word);
                         }
                     }
                 } else if name == "p"
@@ -547,16 +841,31 @@ pub fn parse_ttml(xml: &str, source: LyricsSource) -> Option<LyricsData> {
                         .join(" ");
                     if !normalized.is_empty() {
                         line.text = normalized;
-                        line.background_text = (!bg_norm.is_empty()).then_some(bg_norm);
+                        if !bg_norm.is_empty() {
+                            let derived_start = current_bg_start
+                                .or_else(|| current_bg_words.iter().map(|w| w.start_ms).min());
+                            let derived_end = current_bg_end
+                                .or_else(|| current_bg_words.iter().map(|w| w.end_ms).max())
+                                .or_else(|| derived_start.map(|s| line.end_ms.max(s)));
+                            line.background_text = Some(bg_norm);
+                            line.background_start_ms = derived_start;
+                            line.background_end_ms = derived_end;
+                            line.background_words = std::mem::take(&mut current_bg_words);
+                        }
                         line.translation_text = (!trans_norm.is_empty()).then_some(trans_norm);
                         line.romanization_text = (!roman_norm.is_empty()).then_some(roman_norm);
                         lines.push(line);
+                        explicit_end.push(current_has_explicit_end);
                     }
                     current_bg.clear();
+                    current_bg_start = None;
+                    current_bg_end = None;
+                    current_bg_words.clear();
                     current_trans.clear();
                     current_roman.clear();
                     span_stack.clear();
                     word_stack.clear();
+                    bg_word_stack.clear();
                 }
             }
             Ok(Event::Eof) => break,
@@ -570,7 +879,19 @@ pub fn parse_ttml(xml: &str, source: LyricsSource) -> Option<LyricsData> {
         return None;
     }
 
-    normalize_line_end_times(&mut lines);
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    order.sort_by_key(|&i| lines[i].start_ms);
+    let mut slots: Vec<Option<LyricLine>> = lines.into_iter().map(Some).collect();
+    let old_explicit = explicit_end;
+    let mut sorted_lines = Vec::with_capacity(order.len());
+    let mut sorted_explicit = Vec::with_capacity(order.len());
+    for idx in order {
+        sorted_lines.push(slots[idx].take().expect("valid index"));
+        sorted_explicit.push(old_explicit[idx]);
+    }
+    lines = sorted_lines;
+
+    normalize_line_end_times(&mut lines, &sorted_explicit);
     Some(LyricsData {
         source,
         sync_kind: if has_word_sync {
@@ -626,6 +947,10 @@ pub fn parse_lrc(raw: &str, source: LyricsSource) -> Option<LyricsData> {
                 background_text: None,
                 translation_text: None,
                 romanization_text: None,
+                secondary_voice: false,
+                background_start_ms: None,
+                background_end_ms: None,
+                background_words: Vec::new(),
             });
         }
     }
@@ -635,7 +960,8 @@ pub fn parse_lrc(raw: &str, source: LyricsSource) -> Option<LyricsData> {
     }
 
     lines.sort_by_key(|l| l.start_ms);
-    normalize_line_end_times(&mut lines);
+    let non_explicit = vec![false; lines.len()];
+    normalize_line_end_times(&mut lines, &non_explicit);
 
     Some(LyricsData {
         source,
@@ -661,6 +987,10 @@ pub fn parse_plain(raw: &str, source: LyricsSource) -> Option<LyricsData> {
             background_text: None,
             translation_text: None,
             romanization_text: None,
+            secondary_voice: false,
+            background_start_ms: None,
+            background_end_ms: None,
+            background_words: Vec::new(),
         })
         .collect();
 
@@ -723,8 +1053,11 @@ fn parse_enhanced_lrc_words(input: &str) -> (String, Vec<LyricWord>) {
     (plain.trim().to_string(), words)
 }
 
-fn normalize_line_end_times(lines: &mut [LyricLine]) {
+fn normalize_line_end_times(lines: &mut [LyricLine], explicit_end: &[bool]) {
     for idx in 0..lines.len().saturating_sub(1) {
+        if explicit_end.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
         let next_start = lines[idx + 1].start_ms;
         if next_start > lines[idx].start_ms {
             lines[idx].end_ms = lines[idx].end_ms.min(next_start).max(lines[idx].start_ms);
@@ -896,5 +1229,77 @@ mod tests {
         assert_eq!(parsed_enh.lines[0].text, "Word by word");
         assert_eq!(parsed_enh.lines[0].words.len(), 3);
         assert_eq!(parsed_enh.lines[0].words[1].start_ms, 5_500);
+    }
+
+    #[test]
+    fn ttml_overlapping_lines_keep_explicit_end() {
+        let sample = r#"
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body><div>
+            <p begin="00:00.000" end="00:05.000" ttm:agent="v1">Lead line</p>
+            <p begin="00:03.000" end="00:07.000" ttm:agent="v2">Harmony line</p>
+          </div></body>
+        </tt>
+        "#;
+
+        let parsed = parse_ttml(sample, LyricsSource::BetterLyricsUnison).expect("overlap TTML");
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.lines[0].end_ms, 5_000);
+        assert!(!parsed.lines[0].secondary_voice);
+        assert!(parsed.lines[1].secondary_voice);
+        assert_eq!(parsed.lines[1].end_ms, 7_000);
+    }
+
+    #[test]
+    fn ttml_background_span_timing() {
+        let sample = r#"
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body><div>
+            <p begin="00:05.000" end="00:10.000">
+              <span begin="00:05.000" end="00:07.000">Lead</span>
+              <span ttm:role="x-bg" begin="00:07.200" end="00:09.600">
+                <span begin="00:07.200" end="00:08.300">(oh </span>
+                <span begin="00:08.300" end="00:09.600">yeah)</span>
+              </span>
+            </p>
+          </div></body>
+        </tt>
+        "#;
+
+        let parsed = parse_ttml(sample, LyricsSource::BetterLyricsUnison).expect("bg timing TTML");
+        assert_eq!(parsed.lines.len(), 1);
+        assert_eq!(parsed.lines[0].background_start_ms, Some(7_200));
+        assert_eq!(parsed.lines[0].background_end_ms, Some(9_600));
+        assert_eq!(parsed.lines[0].background_words.len(), 2);
+    }
+
+    #[test]
+    fn lrc_same_timestamp_lines_overlap() {
+        let sample = "[00:10.00]Lead vocal\n[00:10.00]Second vocal\n[00:14.00]Next line";
+        let parsed = parse_lrc(sample, LyricsSource::Lrclib).expect("same timestamp LRC");
+        assert_eq!(parsed.lines.len(), 3);
+        assert!(parsed.lines[0].end_ms > parsed.lines[0].start_ms);
+        assert!(parsed.lines[1].end_ms > parsed.lines[1].start_ms);
+    }
+
+    #[test]
+    fn parses_netease_lyric_json_response() {
+        let json = r#"{
+            "sgc": false,
+            "sfy": false,
+            "qfy": false,
+            "lrc": {
+                "version": 12,
+                "lyric": "[00:12.34]First NetEase line\n[00:16.78]Second NetEase line\n"
+            },
+            "code": 200
+        }"#;
+        let parsed = parse_netease_lyric_json(json).expect("netease lyric parsed");
+        assert_eq!(parsed.source, LyricsSource::NetEase);
+        assert_eq!(parsed.sync_kind, SyncKind::Line);
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.lines[0].start_ms, 12_340);
+        assert_eq!(parsed.lines[0].text, "First NetEase line");
+        assert_eq!(parsed.lines[1].start_ms, 16_780);
     }
 }

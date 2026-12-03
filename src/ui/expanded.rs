@@ -12,13 +12,43 @@ use gpui::{
 };
 
 use crate::models::{
-    ExpandedTab, LoadState, LyricLine, LyricWord, LyricsAlign, LyricsData, LyricsSettings,
+    ExpandedTab, KaraokeMethod, KaraokeRuntimeStatus, LoadState, LyricLine, LyricWord,
+    LyricsAlign, LyricsData, LyricsSettings, LyricsSource, LyricsSourceAttemptStatus,
     LyricsTheme, RepeatMode, SyncKind, Track, format_duration, format_millis,
 };
 use crate::state::EchoState;
-use crate::ui::carousel::{ContextMenuItem, ContextMenuRequest, OpenContextMenuFn};
+use crate::ui::carousel::{
+    ContextMenuItem, ContextMenuRequest, OpenContextMenuFn, append_playlist_menu_items,
+};
+use crate::ui::lyrics_motion::{self, CubicBezier, Depth, ThemeMotion};
 use crate::ui::motion::{self, MotionProfile};
+use crate::ui::text_input::SearchInput;
 use crate::ui::theme::{self, s, sf, so};
+
+pub type OpenSettingsFn = Rc<dyn Fn(&mut App)>;
+
+#[derive(Clone)]
+pub struct LockedRow {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub text: String,
+}
+
+#[derive(Clone)]
+pub struct LockedLayout {
+    pub rows: Vec<LockedRow>,
+    pub bg_rows: Vec<LockedRow>,
+    pub bg_display: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub struct ScrollTween {
+    pub from_y: f32,
+    pub to_y: f32,
+    pub started: Instant,
+    pub duration_ms: f32,
+    pub curve: CubicBezier,
+}
 
 pub struct ExpandedScrollHandles {
     pub up_next: ScrollHandle,
@@ -36,7 +66,14 @@ pub struct ExpandedScrollHandles {
     pub lyrics_manual_scroll: Rc<Cell<bool>>,
     pub lyrics_track_id: Option<String>,
     pub lyrics_viewport_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub lyrics_line_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    pub lyric_layouts: HashMap<usize, LockedLayout>,
+    pub lyric_layout_key: Option<(u32, u32, usize, usize)>,
+    pub lyric_line_content: Rc<RefCell<HashMap<usize, (f32, f32)>>>,
+    pub scroll_tween: Option<ScrollTween>,
+    pub scroll_focus_idx: Option<usize>,
+    pub line_activated_at: HashMap<usize, Instant>,
+    pub smooth_pos_ms: f64,
+    pub smooth_pos_at: Instant,
     pub drag_source_idx: Rc<Cell<Option<usize>>>,
     pub drag_target_idx: Rc<Cell<Option<usize>>>,
     pub drag_start_y: Rc<Cell<f32>>,
@@ -56,6 +93,11 @@ pub struct ExpandedScrollHandles {
     pub line_transition_idx: Option<usize>,
     pub prev_active_idx: Option<usize>,
     pub line_transition_at: Instant,
+    pub lyrics_picker_open: Rc<Cell<bool>>,
+    pub karaoke_popover_open: Rc<Cell<bool>>,
+    pub lyrics_title_input: Option<Entity<SearchInput>>,
+    pub lyrics_artist_input: Option<Entity<SearchInput>>,
+    pub on_open_karaoke_settings: Option<OpenSettingsFn>,
 }
 
 impl ExpandedScrollHandles {
@@ -76,7 +118,14 @@ impl ExpandedScrollHandles {
             lyrics_manual_scroll: Rc::new(Cell::new(false)),
             lyrics_track_id: None,
             lyrics_viewport_bounds: Rc::new(Cell::new(None)),
-            lyrics_line_bounds: Rc::new(RefCell::new(HashMap::new())),
+            lyric_layouts: HashMap::new(),
+            lyric_layout_key: None,
+            lyric_line_content: Rc::new(RefCell::new(HashMap::new())),
+            scroll_tween: None,
+            scroll_focus_idx: None,
+            line_activated_at: HashMap::new(),
+            smooth_pos_ms: 0.0,
+            smooth_pos_at: Instant::now(),
             drag_source_idx: Rc::new(Cell::new(None)),
             drag_target_idx: Rc::new(Cell::new(None)),
             drag_start_y: Rc::new(Cell::new(0.0)),
@@ -96,6 +145,11 @@ impl ExpandedScrollHandles {
             line_transition_idx: None,
             prev_active_idx: None,
             line_transition_at: Instant::now(),
+            lyrics_picker_open: Rc::new(Cell::new(false)),
+            karaoke_popover_open: Rc::new(Cell::new(false)),
+            lyrics_title_input: None,
+            lyrics_artist_input: None,
+            on_open_karaoke_settings: None,
         }
     }
 }
@@ -1404,6 +1458,7 @@ fn render_up_next(
                         }),
                     });
                 }
+                append_playlist_menu_items(&mut items, &entity_for_menu, &track_for_menu, cx);
                 {
                     let e = entity_for_menu.clone();
                     items.push(ContextMenuItem {
@@ -1803,6 +1858,299 @@ fn render_back_to_top_button(
         .into_any_element()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone)]
+enum SweepMode {
+    Word {
+        word_spans: Vec<(usize, usize, u64, u64)>,
+        pos_ms: f64,
+    },
+    Line {
+        frac: f32,
+    },
+}
+
+#[derive(Clone)]
+enum BlockFill {
+    Inactive(f32),
+    Crossfade {
+        from_a: f32,
+        to_a: f32,
+        t: f32,
+    },
+    Sweep {
+        unswept_alpha: f32,
+        bright_alpha: f32,
+        mode: SweepMode,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct PaintParams {
+    align: RowAlign,
+    base_font_f: f32,
+    base_line_h_f: f32,
+    paint_scale: f32,
+    blur_px: f32,
+    dist_abs: usize,
+    stagger_dy: f32,
+    glow: bool,
+    glow_alpha: f32,
+    glow_radius: f32,
+    lift_px: f32,
+    word_push: bool,
+    stylized: bool,
+    letter_wave: bool,
+    wave_elapsed: f32,
+    ui_scale: f32,
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if (edge1 - edge0).abs() < 1e-6 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn reset_lyrics_viewport(handles: &mut ExpandedScrollHandles) {
+    handles.lyrics.set_offset(point(px(0.0), px(0.0)));
+    handles.last_auto_scrolled_line = None;
+    handles.line_transition_idx = None;
+    handles.prev_active_idx = None;
+    handles.scroll_tween = None;
+    handles.scroll_focus_idx = None;
+    handles.lyric_layouts.clear();
+    handles.lyric_layout_key = None;
+    handles.lyric_line_content.borrow_mut().clear();
+    handles.line_activated_at.clear();
+    handles.smooth_pos_ms = 0.0;
+    handles.smooth_pos_at = Instant::now();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_locked_layouts(
+    handles: &mut ExpandedScrollHandles,
+    data: &LyricsData,
+    base_font_f: f32,
+    bg_font_f: f32,
+    wrap_w: f32,
+    text_font: &gpui::Font,
+    bg_font: &gpui::Font,
+    window: &Window,
+) {
+    let key = (
+        base_font_f.to_bits(),
+        wrap_w.round() as u32,
+        data.lines.len(),
+        data.lines.as_ptr() as usize,
+    );
+    if handles.lyric_layout_key == Some(key) {
+        return;
+    }
+    handles.lyric_layout_key = Some(key);
+    handles.lyric_layouts.clear();
+    let max_w = px(wrap_w);
+    let base_px = px(base_font_f);
+    let bg_px = px(bg_font_f);
+    for (idx, line) in data.lines.iter().enumerate() {
+        let rows = wrap_text_rows(&line.text, text_font, base_px, max_w, window);
+        let bg_display = line.background_text.as_ref().map(|bg| {
+            if bg.starts_with('(') && bg.ends_with(')') {
+                bg.clone()
+            } else {
+                format!("({bg})")
+            }
+        });
+        let bg_rows = bg_display
+            .as_deref()
+            .map(|txt| wrap_text_rows(txt, bg_font, bg_px, max_w, window))
+            .unwrap_or_default();
+        handles.lyric_layouts.insert(
+            idx,
+            LockedLayout {
+                rows,
+                bg_rows,
+                bg_display,
+            },
+        );
+    }
+}
+
+fn step_lyrics_scroll(
+    handles: &mut ExpandedScrollHandles,
+    focus_idx: Option<usize>,
+    sync_kind: SyncKind,
+    cfg: &LyricsSettings,
+    motion: &ThemeMotion,
+    adj_pos_ms: u64,
+    dur_ms: u64,
+) -> Option<(f32, f32, f32, CubicBezier)> {
+    if handles.lyrics_manual_scroll.get() {
+        handles.scroll_tween = None;
+        return None;
+    }
+
+    if let Some(idx) = focus_idx {
+        let desired = if let (Some(vp), Some(&(top, h))) = (
+            handles.lyrics_viewport_bounds.get(),
+            handles.lyric_line_content.borrow().get(&idx),
+        ) {
+            let max_y = f32::from(handles.lyrics.max_offset().height).max(0.0);
+            let vp_h_actual = f32::from(vp.size.height);
+            Some((top + h * 0.5 - motion.anchor * vp_h_actual).clamp(0.0, max_y))
+        } else {
+            None
+        };
+
+        let cur_y = (-f32::from(handles.lyrics.offset().y)).max(0.0);
+        if handles.scroll_focus_idx != Some(idx) {
+            handles.scroll_focus_idx = Some(idx);
+            if let Some(to_y) = desired {
+                if (to_y - cur_y).abs() > 1.0 {
+                    handles.scroll_tween = Some(ScrollTween {
+                        from_y: cur_y,
+                        to_y,
+                        started: Instant::now(),
+                        duration_ms: motion.scroll_ms,
+                        curve: motion.scroll_curve,
+                    });
+                } else {
+                    handles.scroll_tween = None;
+                }
+            } else if handles.last_auto_scrolled_line != Some(idx) {
+                handles.last_auto_scrolled_line = Some(idx);
+                handles.lyrics.scroll_to_item(idx);
+            }
+        } else if let Some(to_y) = desired {
+            if let Some(tw) = handles.scroll_tween.as_ref() {
+                if (to_y - tw.to_y).abs() > 1.0 {
+                    handles.scroll_tween = Some(ScrollTween {
+                        from_y: cur_y,
+                        to_y,
+                        started: Instant::now(),
+                        duration_ms: motion.scroll_ms,
+                        curve: motion.scroll_curve,
+                    });
+                }
+            } else if (to_y - cur_y).abs() > 1.5 {
+                handles.scroll_tween = Some(ScrollTween {
+                    from_y: cur_y,
+                    to_y,
+                    started: Instant::now(),
+                    duration_ms: motion.scroll_ms,
+                    curve: motion.scroll_curve,
+                });
+            }
+        }
+    } else if sync_kind == SyncKind::Plain && cfg.auto_scroll_unsynced && dur_ms > 0 {
+        let max_y = f32::from(handles.lyrics.max_offset().height).max(0.0);
+        if max_y > 1.0 {
+            let cur_y = (-f32::from(handles.lyrics.offset().y)).max(0.0);
+            let frac = (adj_pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+            let target_y = frac * max_y;
+            if (target_y - cur_y).abs() > 1.5 {
+                let step_y = cur_y + (target_y - cur_y) * 0.12;
+                handles.lyrics.set_offset(point(px(0.0), px(-step_y)));
+            }
+        }
+        return None;
+    } else if sync_kind != SyncKind::Plain {
+        handles.scroll_focus_idx = None;
+        handles.scroll_tween = None;
+        let cur_y = (-f32::from(handles.lyrics.offset().y)).max(0.0);
+        if cur_y > 1.0 {
+            handles.lyrics.set_offset(point(px(0.0), px(0.0)));
+        }
+        return None;
+    }
+
+    if let Some(tw) = handles.scroll_tween.as_ref() {
+        let elapsed_ms = tw.started.elapsed().as_secs_f32() * 1000.0;
+        let dur = tw.duration_ms.max(1.0);
+        let t = (elapsed_ms / dur).clamp(0.0, 1.0);
+        let eased = tw.curve.ease(t);
+        let next_y = tw.from_y + (tw.to_y - tw.from_y) * eased;
+        handles.lyrics.set_offset(point(px(0.0), px(-next_y)));
+        if t < 1.0 {
+            return Some((elapsed_ms, dur, tw.to_y - tw.from_y, tw.curve));
+        }
+        handles.scroll_tween = None;
+    }
+    None
+}
+
+fn render_intro_note_row(
+    first_start_ms: u64,
+    adj_pos_ms: u64,
+    center: bool,
+    scale: f32,
+) -> (AnyElement, bool) {
+    let (fill_frac, opacity, fading) = if adj_pos_ms < first_start_ms {
+        let frac = (adj_pos_ms as f32 / first_start_ms.max(1) as f32).clamp(0.0, 1.0);
+        (frac, 1.0f32, false)
+    } else {
+        let fade_t = ((adj_pos_ms - first_start_ms) as f32 / 300.0).clamp(0.0, 1.0);
+        let opacity = 1.0 - fade_t * fade_t * (3.0 - 2.0 * fade_t);
+        (1.0, opacity, fade_t < 1.0)
+    };
+    let icon_size = sf(28.0, scale);
+    let fill_h = icon_size * fill_frac;
+
+    let el = div()
+        .flex_none()
+        .w_full()
+        .h(s(44.0, scale))
+        .px(s(10.0, scale))
+        .flex()
+        .items_center()
+        .when(center, |el| el.justify_center())
+        .when(!center, |el| el.justify_start())
+        .child(
+            div()
+                .relative()
+                .size(px(icon_size))
+                .opacity(opacity)
+                .child(
+                    svg()
+                        .path("icons/music-note.svg")
+                        .size(px(icon_size))
+                        .text_color(white_alpha(0.28)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(icon_size))
+                        .h(px(fill_h))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .size(px(icon_size))
+                                .child(
+                                    svg()
+                                        .path("icons/music-note.svg")
+                                        .size(px(icon_size))
+                                        .text_color(white_alpha(1.0)),
+                                ),
+                        ),
+                ),
+        )
+        .into_any_element();
+    (el, fading)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_lyrics(
     state_entity: &Entity<EchoState>,
@@ -1816,13 +2164,13 @@ fn render_lyrics(
 ) -> AnyElement {
     let state = state_entity.read(cx);
     let current_id = state.current_track().map(|t| t.id.clone());
-    if handles.lyrics_track_id != current_id {
-        handles.lyrics_track_id = current_id.clone();
-        handles.lyrics_manual_scroll.set(false);
-        handles.last_auto_scrolled_line = None;
-        handles.line_transition_idx = None;
-        handles.prev_active_idx = None;
-        handles.lyrics_line_bounds.borrow_mut().clear();
+    let is_loading = matches!(state.lyrics, LoadState::Loading);
+    if handles.lyrics_track_id != current_id || is_loading {
+        if handles.lyrics_track_id != current_id {
+            handles.lyrics_track_id = current_id.clone();
+            handles.lyrics_manual_scroll.set(false);
+        }
+        reset_lyrics_viewport(handles);
     }
 
     if current_id.is_none() {
@@ -1839,6 +2187,21 @@ fn render_lyrics(
 
     let cfg = state.lyrics_settings.clone();
     let adj_pos_ms = (pos_ms as i64 + cfg.offset_ms).max(0) as u64;
+    let now = Instant::now();
+    let dt_s = now
+        .duration_since(handles.smooth_pos_at)
+        .as_secs_f64()
+        .clamp(0.0, 0.05);
+    handles.smooth_pos_at = now;
+    let target_pos = adj_pos_ms as f64;
+    if !state.is_playing || (target_pos - handles.smooth_pos_ms).abs() > 180.0 {
+        handles.smooth_pos_ms = target_pos;
+    } else {
+        let predicted = handles.smooth_pos_ms + dt_s * 1000.0;
+        let diff = target_pos - predicted;
+        handles.smooth_pos_ms = (predicted + diff * (dt_s * 10.0).min(1.0)).max(0.0);
+    }
+    let smooth_pos_ms = handles.smooth_pos_ms;
     let center = cfg.align == LyricsAlign::Center;
     let wave_elapsed = handles.wave_start.elapsed().as_secs_f32();
 
@@ -1852,138 +2215,214 @@ fn render_lyrics(
             .text_color(theme::text_secondary())
             .child("Loading Better Lyrics...")
             .into_any_element(),
-        LoadState::Idle => div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(s(12.0, scale))
-            .child(
-                div()
-                    .text_size(s(18.0, scale))
-                    .text_color(theme::text_secondary())
-                    .child("No synchronized lyrics found for this track."),
-            )
-            .child({
-                let btn = div()
-                    .id("lyrics-retry-idle")
-                    .px(s(16.0, scale))
-                    .py(s(8.0, scale))
-                    .rounded(s(16.0, scale))
-                    .border_1()
-                    .border_color(theme::glass_border())
-                    .cursor_pointer()
-                    .text_size(s(14.0, scale))
-                    .text_color(theme::text_primary())
-                    .on_click({
-                        let entity = state_entity.clone();
-                        move |_, _, cx| entity.update(cx, |s, cx| s.retry_lyrics(cx))
-                    })
-                    .child("Check Again");
-                theme::apply_smooth_hover(
-                    btn,
-                    "lyrics-retry-idle",
-                    theme::glass_surface(),
-                    theme::active_pill(),
+        LoadState::Idle | LoadState::Error(_) => {
+            let is_err = matches!(&state.lyrics, LoadState::Error(_));
+            let headline = match &state.lyrics {
+                LoadState::Error(msg) => msg.clone(),
+                _ => "No synchronized lyrics found for this track.".to_string(),
+            };
+            let picker_open = handles.lyrics_picker_open.get();
+            let picker_toggle_cell = handles.lyrics_picker_open.clone();
+            let notify_picker = on_notify.clone();
+            let attempts = state.lyrics_lookup_attempts.clone();
+            let title_input = handles.lyrics_title_input.clone();
+            let artist_input = handles.lyrics_artist_input.clone();
+
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .px(s(16.0, scale))
+                .gap(s(12.0, scale))
+                .child(
+                    div()
+                        .text_size(s(if is_err { 15.0 } else { 18.0 }, scale))
+                        .text_color(if is_err {
+                            theme::text_primary()
+                        } else {
+                            theme::text_secondary()
+                        })
+                        .text_center()
+                        .child(headline),
                 )
-            })
-            .into_any_element(),
-        LoadState::Error(msg) => div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(s(12.0, scale))
-            .child(
-                div()
-                    .text_size(s(16.0, scale))
-                    .text_color(theme::text_primary())
-                    .child(msg.clone()),
-            )
-            .child(
-                div()
-                    .id("lyrics-retry-err")
-                    .px(s(16.0, scale))
-                    .py(s(8.0, scale))
-                    .rounded(s(16.0, scale))
-                    .bg(theme::active_pill())
-                    .cursor_pointer()
-                    .text_size(s(14.0, scale))
-                    .text_color(theme::text_primary())
-                    .on_click({
-                        let entity = state_entity.clone();
-                        move |_, _, cx| entity.update(cx, |s, cx| s.retry_lyrics(cx))
-                    })
-                    .child("Retry"),
-            )
-            .into_any_element(),
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_center()
+                        .gap(s(8.0, scale))
+                        .child({
+                            let btn = div()
+                                .id("lyrics-retry-idle")
+                                .px(s(16.0, scale))
+                                .py(s(8.0, scale))
+                                .rounded(s(16.0, scale))
+                                .border_1()
+                                .border_color(theme::glass_border())
+                                .cursor_pointer()
+                                .text_size(s(13.5, scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .on_click({
+                                    let entity = state_entity.clone();
+                                    move |_, _, cx| entity.update(cx, |s, cx| s.retry_lyrics(cx))
+                                })
+                                .child("Refresh Lyrics");
+                            theme::apply_smooth_hover(
+                                btn,
+                                "lyrics-retry-idle",
+                                theme::glass_surface(),
+                                theme::active_pill(),
+                            )
+                        })
+                        .child({
+                            let btn = div()
+                                .id("lyrics-find-libraries-btn")
+                                .px(s(14.0, scale))
+                                .py(s(8.0, scale))
+                                .rounded(s(16.0, scale))
+                                .border_1()
+                                .border_color(if picker_open {
+                                    theme::glass_rim_border()
+                                } else {
+                                    theme::glass_border()
+                                })
+                                .cursor_pointer()
+                                .text_size(s(13.5, scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .on_click(move |_, _, cx| {
+                                    picker_toggle_cell.set(!picker_toggle_cell.get());
+                                    notify_picker(cx);
+                                })
+                                .child(if picker_open {
+                                    "Hide Libraries"
+                                } else {
+                                    "Find in Libraries"
+                                });
+                            theme::apply_smooth_button_bg(
+                                btn,
+                                "lyrics-find-libraries-btn",
+                                picker_open,
+                                theme::glass_surface(),
+                                theme::active_pill(),
+                                theme::glass_surface_hover(),
+                            )
+                        }),
+                )
+                .when(picker_open, |col| {
+                    col.child(render_lyrics_library_picker(
+                        "idle-lyrics-picker",
+                        state_entity,
+                        &attempts,
+                        None,
+                        title_input.as_ref(),
+                        artist_input.as_ref(),
+                        handles.lyrics_picker_open.clone(),
+                        on_notify.clone(),
+                        scale,
+                    ))
+                })
+                .into_any_element()
+        }
         LoadState::Loaded(data) => {
-            let active_idx = active_lyric_index(data, adj_pos_ms);
-            if active_idx != handles.line_transition_idx {
+            let motion = lyrics_motion::theme_motion(cfg.theme);
+            let active_set = lyrics_motion::compute_active(data, adj_pos_ms);
+            let focus_idx = active_set.focus;
+
+            if focus_idx != handles.line_transition_idx {
                 handles.prev_active_idx = handles.line_transition_idx;
-                handles.line_transition_idx = active_idx;
+                handles.line_transition_idx = focus_idx;
                 handles.line_transition_at = Instant::now();
             }
-            let trans_raw =
-                (handles.line_transition_at.elapsed().as_secs_f32() / 0.28).clamp(0.0, 1.0);
-            let ease_out = 1.0 - (1.0 - trans_raw).powi(3);
-            let manual_scrolled = handles.lyrics_manual_scroll.get();
+            handles
+                .line_activated_at
+                .retain(|k, _| active_set.active.binary_search(k).is_ok());
+            for &a_idx in &active_set.active {
+                handles
+                    .line_activated_at
+                    .entry(a_idx)
+                    .or_insert_with(Instant::now);
+            }
 
-            // Center active lyric vertically inside the viewport when auto-scrolling is active.
-            if !manual_scrolled {
-                if let Some(idx) = active_idx {
-                    if let (Some(vp_bounds), Some(line_bounds)) = (
-                        handles.lyrics_viewport_bounds.get(),
-                        handles.lyrics_line_bounds.borrow().get(&idx).copied(),
-                    ) {
-                        let current_y = (-f32::from(handles.lyrics.offset().y)).max(0.0);
-                        let max_y = f32::from(handles.lyrics.max_offset().height).max(0.0);
-                        let delta_center =
-                            f32::from(line_bounds.center().y) - f32::from(vp_bounds.center().y);
-                        let target_y = (current_y + delta_center).clamp(0.0, max_y);
-                        if (target_y - current_y).abs() > 2.0 {
-                            let step_y = current_y + (target_y - current_y) * 0.24;
-                            handles.lyrics.set_offset(point(px(0.0), px(-step_y)));
-                        }
-                        handles.last_auto_scrolled_line = Some(idx);
-                    } else if handles.last_auto_scrolled_line != Some(idx) {
-                        handles.last_auto_scrolled_line = Some(idx);
-                        handles.lyrics.scroll_to_item(idx);
-                    }
-                } else if data.sync_kind == SyncKind::Plain
-                    && cfg.auto_scroll_unsynced
-                    && dur_ms > 0
-                {
-                    let max_y = f32::from(handles.lyrics.max_offset().height).max(0.0);
-                    if max_y > 1.0 {
-                        let current_y = (-f32::from(handles.lyrics.offset().y)).max(0.0);
-                        let frac = (adj_pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
-                        let target_y = frac * max_y;
-                        if (target_y - current_y).abs() > 1.5 {
-                            let step_y = current_y + (target_y - current_y) * 0.12;
-                            handles.lyrics.set_offset(point(px(0.0), px(-step_y)));
-                        }
+            let focus_dur_s = (motion.focus_ms / 1000.0).max(0.001);
+            let focus_raw =
+                (handles.line_transition_at.elapsed().as_secs_f32() / focus_dur_s).clamp(0.0, 1.0);
+            let focus_eased = motion.focus_curve.ease(focus_raw);
+            let focus_transition_running = focus_raw < 1.0 && handles.prev_active_idx.is_some();
+
+            let vp_bounds_now = handles.lyrics_viewport_bounds.get();
+            let vp_h = vp_bounds_now
+                .map(|b| f32::from(b.size.height))
+                .unwrap_or(520.0);
+            let avail_w = vp_bounds_now
+                .map(|b| (f32::from(b.size.width) - sf(24.0, scale)).max(220.0))
+                .unwrap_or_else(|| sf(560.0, scale));
+
+            let base_font_f = sf(cfg.font_size, scale);
+            let bg_font_f = sf((cfg.font_size * 0.60).max(13.0), scale);
+            let text_font = font(theme::FONT_FAMILY).bold();
+            let mut bg_font = font(theme::FONT_FAMILY);
+            bg_font.weight = FontWeight::MEDIUM;
+            let push_headroom = if cfg.stylized_animations && motion.word_push {
+                0.18 * base_font_f
+            } else {
+                0.0
+            };
+            let wrap_w = (avail_w / motion.active_scale.max(1.0) - push_headroom).max(160.0);
+
+            ensure_locked_layouts(
+                handles,
+                data,
+                base_font_f,
+                bg_font_f,
+                wrap_w,
+                &text_font,
+                &bg_font,
+                window,
+            );
+
+            let scroll_stagger = step_lyrics_scroll(
+                handles,
+                focus_idx,
+                data.sync_kind,
+                &cfg,
+                &motion,
+                adj_pos_ms,
+                dur_ms,
+            );
+            let cur_scroll_y = (-f32::from(handles.lyrics.offset().y)).max(0.0);
+            let bottom_pad = px((vp_h * (1.0 - motion.anchor)).max(120.0));
+
+            let show_intro_note = data.sync_kind != SyncKind::Plain
+                && data.lines.first().is_some_and(|l| l.start_ms >= 2000);
+            let (intro_row, intro_fading) = if show_intro_note {
+                let (el, fading) =
+                    render_intro_note_row(data.lines[0].start_ms, adj_pos_ms, center, scale);
+                (Some(el), fading)
+            } else {
+                (None, false)
+            };
+
+            let mut any_crossfade_running = intro_fading;
+            if !motion.sweep && motion.crossfade_ms > 0.0 {
+                for &a_idx in &active_set.active {
+                    if let Some(t0) = handles.line_activated_at.get(&a_idx)
+                        && t0.elapsed().as_secs_f32() * 1000.0 < motion.crossfade_ms
+                    {
+                        any_crossfade_running = true;
+                        break;
                     }
                 }
             }
 
-            let vp_h = handles
-                .lyrics_viewport_bounds
-                .get()
-                .map(|b| f32::from(b.size.height))
-                .unwrap_or(520.0);
-            let avail_w = handles
-                .lyrics_viewport_bounds
-                .get()
-                .map(|b| (f32::from(b.size.width) - sf(44.0, scale)).max(220.0))
-                .unwrap_or_else(|| sf(560.0, scale));
-            let half_pad = px((vp_h * 0.42).max(120.0));
-
             let lyrics_bar_visible =
                 handles.lyrics_hovered.get() || handles.lyrics_bar_dragging.get();
-            let scrollbar = render_v_scrollbar(
+            let scrollbar_el = render_v_scrollbar(
                 "lyrics-v-scrollbar",
                 handles.lyrics.clone(),
                 handles.lyrics_bar_bounds.clone(),
@@ -1991,8 +2430,10 @@ fn render_lyrics(
                 Some(handles.lyrics_manual_scroll.clone()),
                 lyrics_bar_visible,
                 scale,
-            );
+            )
+            .unwrap_or_else(|| div().flex_none().w(s(12.0, scale)).h_full().into_any_element());
 
+            let manual_scrolled = handles.lyrics_manual_scroll.get();
             let vp_bounds_cell = handles.lyrics_viewport_bounds.clone();
             let lyrics_hover_cell = handles.lyrics_hovered.clone();
             let manual_scroll_wheel = handles.lyrics_manual_scroll.clone();
@@ -2000,15 +2441,211 @@ fn render_lyrics(
             let notify_wheel = on_notify.clone();
             let notify_lyrics_hover = on_notify.clone();
             let notify_resume_hover = on_notify.clone();
-            let notify_btn = on_notify;
+            let notify_btn = on_notify.clone();
             let scroll_for_btn = handles.lyrics.clone();
             let vp_for_btn = handles.lyrics_viewport_bounds.clone();
-            let line_bounds_for_btn = handles.lyrics_line_bounds.clone();
+            let content_for_btn = handles.lyric_line_content.clone();
             let resume_hovered = handles.resume_btn_hovered.get();
             let resume_hover_cell = handles.resume_btn_hovered.clone();
+            let karaoke_enabled = state.karaoke_settings.enabled;
+            let karaoke_method = state.karaoke_settings.method;
+            let karaoke_status = state.karaoke_status.clone();
+            let karaoke_badge = karaoke_status.badge_label();
+            let loaded_source = data.source;
+            let loaded_attempts = state.lyrics_lookup_attempts.clone();
+            let picker_open = handles.lyrics_picker_open.get();
+            let karaoke_popover_open = handles.karaoke_popover_open.get();
+            let picker_cell = handles.lyrics_picker_open.clone();
+            let karaoke_pop_cell = handles.karaoke_popover_open.clone();
+            let title_input = handles.lyrics_title_input.clone();
+            let artist_input = handles.lyrics_artist_input.clone();
+            let open_karaoke_settings = handles.on_open_karaoke_settings.clone();
+            let notify_corner = on_notify.clone();
             let show_resume_btn = manual_scrolled
                 && (data.sync_kind != SyncKind::Plain || cfg.auto_scroll_unsynced);
 
+            let line_elements: Vec<AnyElement> = data
+                .lines
+                .iter()
+                .enumerate()
+                .map(|(idx, line)| {
+                    let is_active = active_set.active.binary_search(&idx).is_ok();
+                    let curr_dist = if is_active {
+                        0
+                    } else {
+                        focus_idx.map_or(idx as isize + 1, |f| idx as isize - f as isize)
+                    };
+                    let curr_depth = if data.sync_kind == SyncKind::Plain {
+                        Depth::new(0.92, 0.0, 1.0)
+                    } else {
+                        lyrics_motion::depth_for(&motion, curr_dist, cfg.focus_fade)
+                    };
+                    let prev_depth = if data.sync_kind == SyncKind::Plain {
+                        curr_depth
+                    } else {
+                        let prev_dist = handles.prev_active_idx.map_or(curr_dist, |pf| {
+                            if is_active && focus_idx != Some(idx) {
+                                0
+                            } else {
+                                idx as isize - pf as isize
+                            }
+                        });
+                        lyrics_motion::depth_for(&motion, prev_dist, cfg.focus_fade)
+                    };
+                    let mut depth = prev_depth.lerp(curr_depth, focus_eased);
+
+                    if !is_active
+                        && data.sync_kind != SyncKind::Plain
+                        && let Some(&(top, h)) = handles.lyric_line_content.borrow().get(&idx)
+                    {
+                        let vp_y = top + h * 0.5 - cur_scroll_y;
+                        let y_frac = (vp_y / vp_h.max(1.0)).clamp(0.0, 1.0);
+                        let top_fade = if motion.edge_top > 0.0 {
+                            smoothstep(0.0, motion.edge_top, y_frac)
+                        } else {
+                            1.0
+                        };
+                        let bot_fade = if motion.edge_bottom < 1.0 {
+                            1.0 - smoothstep(motion.edge_bottom, 1.0, y_frac)
+                        } else {
+                            1.0
+                        };
+                        depth.alpha *= (top_fade * bot_fade).clamp(0.0, 1.0);
+                    }
+
+                    let lead_align = if center {
+                        RowAlign::Center
+                    } else {
+                        RowAlign::Left
+                    };
+                    let line_align = if line.secondary_voice && !center {
+                        RowAlign::Right
+                    } else {
+                        lead_align
+                    };
+                    if line.secondary_voice && center {
+                        depth.scale *= 0.92;
+                        if !is_active {
+                            depth.alpha *= 0.90;
+                        }
+                    }
+
+                    let stagger_dy = if motion.stagger_ms > 0.0
+                        && let (Some(f), Some((elapsed_ms, dur_s_ms, delta_y, curve))) =
+                            (focus_idx, scroll_stagger)
+                        && idx > f
+                    {
+                        let k = idx - f;
+                        if k <= 6 {
+                            let delay = k as f32 * motion.stagger_ms;
+                            let t_lead = (elapsed_ms / dur_s_ms).clamp(0.0, 1.0);
+                            let lag_dur = (dur_s_ms - delay).max(80.0);
+                            let t_lag = ((elapsed_ms - delay).max(0.0) / lag_dur).clamp(0.0, 1.0);
+                            (curve.ease(t_lead) - curve.ease(t_lag)) * delta_y
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+
+                    let activated_at = handles.line_activated_at.get(&idx).copied();
+                    let locked = handles
+                        .lyric_layouts
+                        .get(&idx)
+                        .expect("locked layout populated");
+
+                    let is_timed = data.sync_kind != SyncKind::Plain;
+                    let line_start = line.start_ms;
+                    let content_map = handles.lyric_line_content.clone();
+                    let vp_for_line = handles.lyrics_viewport_bounds.clone();
+                    let scroll_for_line = handles.lyrics.clone();
+                    let manual_click = handles.lyrics_manual_scroll.clone();
+
+                    div()
+                        .id(SharedString::from(format!("lyric-line-{idx}")))
+                        .relative()
+                        .w_full()
+                        .rounded(s(10.0, scale))
+                        .px(s(10.0, scale))
+                        .py(s(6.0, scale))
+                        .flex()
+                        .flex_col()
+                        .gap(s(4.0, scale))
+                        .map(|el| match line_align {
+                            RowAlign::Left => el.items_start(),
+                            RowAlign::Center => el.items_center(),
+                            RowAlign::Right => el.items_end(),
+                        })
+                        .when(is_timed, |el| {
+                            let target_ms = (line_start as i64 - cfg.offset_ms).max(0) as u64;
+                            let entity = state_entity.clone();
+                            let line_id = format!("lyric-line-{idx}");
+                            let clickable = el.cursor_pointer().on_click(move |_, _, cx| {
+                                manual_click.set(false);
+                                entity.update(cx, |s, cx| {
+                                    s.seek_to(Duration::from_millis(target_ms), cx);
+                                });
+                            });
+                            theme::apply_smooth_hover(
+                                clickable,
+                                line_id,
+                                theme::transparent(),
+                                theme::glass_surface(),
+                            )
+                        })
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    if let Some(vp) = vp_for_line.get() {
+                                        let scroll_y = f32::from(scroll_for_line.offset().y);
+                                        let top = f32::from(bounds.origin.y)
+                                            - f32::from(vp.origin.y)
+                                            - scroll_y;
+                                        let height = f32::from(bounds.size.height);
+                                        content_map.borrow_mut().insert(idx, (top, height));
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .size_full()
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .child(render_lyric_line_text(
+                            line,
+                            locked,
+                            is_active,
+                            curr_dist.unsigned_abs(),
+                            depth,
+                            line_align,
+                            stagger_dy,
+                            activated_at,
+                            &motion,
+                            data.sync_kind,
+                            adj_pos_ms,
+                            smooth_pos_ms,
+                            wave_elapsed,
+                            base_font_f,
+                            bg_font_f,
+                            &text_font,
+                            &bg_font,
+                            &cfg,
+                            scale,
+                        ))
+                        .into_any_element()
+                })
+                .collect();
+
+            let anim_active = state.is_playing
+                || handles.scroll_tween.is_some()
+                || focus_transition_running
+                || any_crossfade_running;
+            if anim_active {
+                window.request_animation_frame();
+            }
+
+            let anchor_frac = motion.anchor;
             div()
                 .id("expanded-lyrics-container")
                 .size_full()
@@ -2043,95 +2680,10 @@ fn render_lyrics(
                                 .when(center, |el| el.items_center())
                                 .when(!center, |el| el.items_start())
                                 .gap(s(cfg.line_gap, scale))
-                                .child(div().flex_none().w_full().h(half_pad))
-                                .children(data.lines.iter().enumerate().map(|(idx, line)| {
-                                    let is_active = active_idx == Some(idx);
-                                    let is_outgoing = !is_active
-                                        && handles.prev_active_idx == Some(idx)
-                                        && trans_raw < 1.0;
-                                    let dist = active_idx.map_or(1, |a| idx.abs_diff(a));
-                                    let target_inactive_alpha = if !cfg.focus_fade {
-                                        0.60f32
-                                    } else if cfg.theme == LyricsTheme::Spotlight {
-                                        match dist {
-                                            1 => 0.30,
-                                            2 => 0.18,
-                                            _ => 0.10,
-                                        }
-                                    } else {
-                                        match dist {
-                                            1 => 0.42,
-                                            2 => 0.28,
-                                            _ => 0.18,
-                                        }
-                                    };
-                                    let is_timed = data.sync_kind != SyncKind::Plain;
-                                    let line_start = line.start_ms;
-                                    let lb_map = handles.lyrics_line_bounds.clone();
-                                    let manual_click = handles.lyrics_manual_scroll.clone();
-
-                                    div()
-                                        .id(SharedString::from(format!("lyric-line-{idx}")))
-                                        .relative()
-                                        .w_full()
-                                        .rounded(s(10.0, scale))
-                                        .px(s(10.0, scale))
-                                        .py(s(6.0, scale))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(s(4.0, scale))
-                                        .when(center, |el| el.items_center())
-                                        .when(!center, |el| el.items_start())
-                                        .when(is_timed, |el| {
-                                            let target_ms =
-                                                (line_start as i64 - cfg.offset_ms).max(0) as u64;
-                                            let entity = state_entity.clone();
-                                            let line_id = format!("lyric-line-{idx}");
-                                            let clickable = el.cursor_pointer().on_click(
-                                                move |_, _, cx| {
-                                                    manual_click.set(false);
-                                                    entity.update(cx, |s, cx| {
-                                                        s.seek_to(
-                                                            Duration::from_millis(target_ms),
-                                                            cx,
-                                                        );
-                                                    });
-                                                },
-                                            );
-                                            theme::apply_smooth_hover(
-                                                clickable,
-                                                line_id,
-                                                theme::transparent(),
-                                                theme::glass_surface(),
-                                            )
-                                        })
-                                        .child(
-                                            canvas(
-                                                move |bounds, _, _| {
-                                                    lb_map.borrow_mut().insert(idx, bounds);
-                                                },
-                                                |_, _, _, _| {},
-                                            )
-                                            .size_full()
-                                            .absolute()
-                                            .inset_0(),
-                                        )
-                                        .child(render_lyric_line_text(
-                                            line,
-                                            is_active,
-                                            is_outgoing,
-                                            ease_out,
-                                            target_inactive_alpha,
-                                            data.sync_kind,
-                                            adj_pos_ms,
-                                            wave_elapsed,
-                                            avail_w,
-                                            &cfg,
-                                            scale,
-                                            window,
-                                        ))
-                                }))
-                                .child(div().flex_none().w_full().h(half_pad)),
+                                .child(div().flex_none().w_full().h(s(12.0, scale)))
+                                .when_some(intro_row, |col, row| col.child(row))
+                                .children(line_elements)
+                                .child(div().flex_none().w_full().h(bottom_pad)),
                         )
                         .child(
                             canvas(
@@ -2184,19 +2736,16 @@ fn render_lyrics(
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
                                         manual_scroll_btn.set(false);
-                                        if let (Some(idx), Some(vp)) =
-                                            (active_idx, vp_for_btn.get())
-                                            && let Some(lb) =
-                                                line_bounds_for_btn.borrow().get(&idx).copied()
+                                        if let (Some(idx), Some(vp)) = (focus_idx, vp_for_btn.get())
+                                            && let Some(&(top, h)) =
+                                                content_for_btn.borrow().get(&idx)
                                         {
-                                            let cur = (-f32::from(scroll_for_btn.offset().y)).max(0.0);
                                             let max_y = f32::from(
                                                 scroll_for_btn.max_offset().height,
                                             )
                                             .max(0.0);
-                                            let target = (cur
-                                                + (f32::from(lb.center().y)
-                                                    - f32::from(vp.center().y)))
+                                            let target = (top + h * 0.5
+                                                - anchor_frac * f32::from(vp.size.height))
                                             .clamp(0.0, max_y);
                                             scroll_for_btn
                                                 .set_offset(point(px(0.0), px(-target)));
@@ -2207,10 +2756,678 @@ fn render_lyrics(
                             ),
                     )
                 })
-                .when_some(scrollbar, |row, sb| row.child(sb))
+                .child(render_lyrics_top_right_controls(
+                    state_entity,
+                    karaoke_enabled,
+                    karaoke_method,
+                    &karaoke_status,
+                    karaoke_badge,
+                    loaded_source,
+                    &loaded_attempts,
+                    picker_open,
+                    karaoke_popover_open,
+                    picker_cell,
+                    karaoke_pop_cell,
+                    title_input.as_ref(),
+                    artist_input.as_ref(),
+                    open_karaoke_settings,
+                    notify_corner,
+                    scale,
+                ))
+                .child(scrollbar_el)
                 .into_any_element()
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_lyrics_library_picker(
+    id_prefix: &'static str,
+    state_entity: &Entity<EchoState>,
+    attempts: &[(LyricsSource, LyricsSourceAttemptStatus)],
+    active_source: Option<LyricsSource>,
+    title_input: Option<&Entity<SearchInput>>,
+    artist_input: Option<&Entity<SearchInput>>,
+    picker_cell: Rc<Cell<bool>>,
+    on_notify: Rc<dyn Fn(&mut App) + 'static>,
+    scale: f32,
+) -> AnyElement {
+    let read_inputs = |cx: &App| -> (Option<String>, Option<String>) {
+        let t = title_input.map(|e| e.read(cx).value.trim().to_string());
+        let a = artist_input.map(|e| e.read(cx).value.trim().to_string());
+        (t, a)
+    };
+
+    div()
+        .id(SharedString::from(format!("{id_prefix}-card")))
+        .occlude()
+        .w_full()
+        .max_w(s(440.0, scale))
+        .p(s(12.0, scale))
+        .rounded(s(14.0, scale))
+        .bg(rgba(0x161922ea))
+        .border_1()
+        .border_color(theme::glass_rim_border())
+        .shadow(vec![theme::glass_shadow(scale)])
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .flex()
+        .flex_col()
+        .gap(s(10.0, scale))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(s(12.5, scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child("Find Lyrics in Libraries"),
+                )
+                .child({
+                    let close_cell = picker_cell.clone();
+                    let close_notify = on_notify.clone();
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-close")))
+                        .px(s(8.0, scale))
+                        .py(s(3.0, scale))
+                        .rounded(s(8.0, scale))
+                        .bg(theme::glass_surface())
+                        .cursor_pointer()
+                        .text_size(s(11.0, scale))
+                        .text_color(theme::text_secondary())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            close_cell.set(false);
+                            close_notify(cx);
+                        })
+                        .child("Close")
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(s(6.0, scale))
+                .child({
+                    let st = state_entity.clone();
+                    let t_in = title_input.cloned();
+                    let a_in = artist_input.cloned();
+                    let btn = div()
+                        .id(SharedString::from(format!("{id_prefix}-try-all")))
+                        .px(s(10.0, scale))
+                        .py(s(5.0, scale))
+                        .rounded(s(10.0, scale))
+                        .border_1()
+                        .border_color(theme::glass_rim_border())
+                        .cursor_pointer()
+                        .text_size(s(11.5, scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let t = t_in.as_ref().map(|e| e.read(cx).value.trim().to_string());
+                            let a = a_in.as_ref().map(|e| e.read(cx).value.trim().to_string());
+                            st.update(cx, |s, cx| s.fetch_lyrics_custom(None, t, a, cx));
+                        })
+                        .child("Try All");
+                    theme::apply_smooth_hover(
+                        btn,
+                        SharedString::from(format!("{id_prefix}-try-all")),
+                        theme::active_pill(),
+                        theme::glass_surface_hover(),
+                    )
+                })
+                .children(LyricsSource::all().into_iter().map(|src| {
+                    let is_active = active_source == Some(src);
+                    let status_suffix = attempts
+                        .iter()
+                        .find(|(s, _)| *s == src)
+                        .map(|(_, st)| match st {
+                            LyricsSourceAttemptStatus::Found => " • Found",
+                            LyricsSourceAttemptStatus::NotFound => " • No match",
+                            LyricsSourceAttemptStatus::Error(_) => " • Error",
+                            LyricsSourceAttemptStatus::Skipped => " • Off",
+                        })
+                        .unwrap_or("");
+                    let st = state_entity.clone();
+                    let t_in = title_input.cloned();
+                    let a_in = artist_input.cloned();
+                    let close_cell = picker_cell.clone();
+                    let id = SharedString::from(format!("{id_prefix}-src-{src:?}"));
+                    let btn = div()
+                        .id(id.clone())
+                        .px(s(10.0, scale))
+                        .py(s(5.0, scale))
+                        .rounded(s(10.0, scale))
+                        .border_1()
+                        .border_color(if is_active {
+                            theme::glass_rim_border()
+                        } else {
+                            theme::glass_border()
+                        })
+                        .cursor_pointer()
+                        .text_size(s(11.5, scale))
+                        .text_color(theme::text_primary())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let t = t_in.as_ref().map(|e| e.read(cx).value.trim().to_string());
+                            let a = a_in.as_ref().map(|e| e.read(cx).value.trim().to_string());
+                            close_cell.set(false);
+                            st.update(cx, |s, cx| s.fetch_lyrics_custom(Some(src), t, a, cx));
+                        })
+                        .child(format!("{}{status_suffix}", src.display_name()));
+                    theme::apply_smooth_button_bg(
+                        btn,
+                        id,
+                        is_active,
+                        theme::glass_surface(),
+                        theme::active_pill(),
+                        theme::glass_surface_hover(),
+                    )
+                })),
+        )
+        .when_some(title_input.zip(artist_input), |col, (t_ent, a_ent)| {
+            let st = state_entity.clone();
+            let t_ent_btn = t_ent.clone();
+            let a_ent_btn = a_ent.clone();
+            let _ = read_inputs;
+            col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(s(6.0, scale))
+                    .child(
+                        div()
+                            .text_size(s(11.0, scale))
+                            .text_color(theme::text_muted())
+                            .child("Custom title / artist override:"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(s(6.0, scale))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(s(8.0, scale))
+                                    .py(s(5.0, scale))
+                                    .rounded(s(8.0, scale))
+                                    .bg(theme::glass_surface())
+                                    .border_1()
+                                    .border_color(theme::glass_border())
+                                    .child(t_ent.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(s(8.0, scale))
+                                    .py(s(5.0, scale))
+                                    .rounded(s(8.0, scale))
+                                    .bg(theme::glass_surface())
+                                    .border_1()
+                                    .border_color(theme::glass_border())
+                                    .child(a_ent.clone()),
+                            )
+                            .child({
+                                let id = SharedString::from(format!("{id_prefix}-custom-go"));
+                                let btn = div()
+                                    .id(id.clone())
+                                    .px(s(10.0, scale))
+                                    .py(s(6.0, scale))
+                                    .rounded(s(8.0, scale))
+                                    .border_1()
+                                    .border_color(theme::glass_rim_border())
+                                    .cursor_pointer()
+                                    .text_size(s(11.5, scale))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let t = Some(t_ent_btn.read(cx).value.trim().to_string());
+                                        let a = Some(a_ent_btn.read(cx).value.trim().to_string());
+                                        st.update(cx, |s, cx| {
+                                            s.fetch_lyrics_custom(None, t, a, cx);
+                                        });
+                                    })
+                                    .child("Search");
+                                theme::apply_smooth_hover(
+                                    btn,
+                                    id,
+                                    theme::active_pill(),
+                                    theme::glass_surface_hover(),
+                                )
+                            }),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_lyrics_top_right_controls(
+    state_entity: &Entity<EchoState>,
+    karaoke_enabled: bool,
+    karaoke_method: KaraokeMethod,
+    karaoke_status: &KaraokeRuntimeStatus,
+    karaoke_badge: Option<String>,
+    loaded_source: LyricsSource,
+    loaded_attempts: &[(LyricsSource, LyricsSourceAttemptStatus)],
+    picker_open: bool,
+    karaoke_popover_open: bool,
+    picker_cell: Rc<Cell<bool>>,
+    karaoke_pop_cell: Rc<Cell<bool>>,
+    title_input: Option<&Entity<SearchInput>>,
+    artist_input: Option<&Entity<SearchInput>>,
+    open_karaoke_settings: Option<OpenSettingsFn>,
+    on_notify: Rc<dyn Fn(&mut App) + 'static>,
+    scale: f32,
+) -> AnyElement {
+    let picker_toggle_cell = picker_cell.clone();
+    let pop_toggle_cell = karaoke_pop_cell.clone();
+    let pop_for_mic_rmb = karaoke_pop_cell.clone();
+    let picker_for_mic = picker_cell.clone();
+    let notify_picker_btn = on_notify.clone();
+    let notify_pop_pill = on_notify.clone();
+    let notify_mic_rmb = on_notify.clone();
+    let karaoke_entity_toggle = state_entity.clone();
+    let source_label = loaded_source.display_name();
+
+    div()
+        .absolute()
+        .top(s(12.0, scale))
+        .right(s(22.0, scale))
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(s(8.0, scale))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(s(6.0, scale))
+                .child({
+                    let btn = div()
+                        .id("lyrics-source-refresh-btn")
+                        .occlude()
+                        .h(s(34.0, scale))
+                        .px(s(10.0, scale))
+                        .rounded(s(17.0, scale))
+                        .border_1()
+                        .border_color(if picker_open {
+                            theme::glass_rim_border()
+                        } else {
+                            theme::glass_border()
+                        })
+                        .shadow(vec![theme::subtle_nav_shadow(scale)])
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(s(5.0, scale))
+                        .tooltip(move |_, cx| {
+                            theme::TooltipPill::build(
+                                format!("Lyrics: {source_label} • Switch library or refresh"),
+                                scale,
+                                cx,
+                            )
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let next = !picker_toggle_cell.get();
+                            picker_toggle_cell.set(next);
+                            if next {
+                                karaoke_pop_cell.set(false);
+                            }
+                            notify_picker_btn(cx);
+                        });
+                    theme::apply_smooth_button_bg(
+                        btn,
+                        "lyrics-source-refresh-btn",
+                        picker_open,
+                        theme::glass_surface(),
+                        theme::active_pill(),
+                        theme::glass_surface_hover(),
+                    )
+                    .child(
+                        svg()
+                            .path("icons/lyrics.svg")
+                            .size(s(14.0, scale))
+                            .text_color(theme::text_secondary()),
+                    )
+                    .child(
+                        div()
+                            .text_size(s(11.0, scale))
+                            .text_color(theme::text_secondary())
+                            .child(source_label),
+                    )
+                })
+                .when_some(karaoke_badge, |row, badge| {
+                    let pop_cell = pop_toggle_cell.clone();
+                    let p_cell = picker_cell.clone();
+                    let n_pill = notify_pop_pill.clone();
+                    row.child({
+                        let pill = div()
+                            .id("lyrics-karaoke-status-pill")
+                            .occlude()
+                            .h(s(34.0, scale))
+                            .px(s(10.0, scale))
+                            .rounded(s(17.0, scale))
+                            .border_1()
+                            .border_color(theme::glass_rim_border())
+                            .shadow(vec![theme::subtle_nav_shadow(scale)])
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .tooltip(move |_, cx| {
+                                theme::TooltipPill::build(
+                                    "Click to switch Karaoke vocal-removal method",
+                                    scale,
+                                    cx,
+                                )
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let next = !pop_cell.get();
+                                pop_cell.set(next);
+                                if next {
+                                    p_cell.set(false);
+                                }
+                                n_pill(cx);
+                            })
+                            .child(
+                                div()
+                                    .text_size(s(11.0, scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_primary())
+                                    .child(badge),
+                            );
+                        theme::apply_smooth_button_bg(
+                            pill,
+                            "lyrics-karaoke-status-pill",
+                            karaoke_popover_open,
+                            theme::glass_surface(),
+                            theme::active_pill(),
+                            theme::glass_surface_hover(),
+                        )
+                    })
+                })
+                .child({
+                    let btn = div()
+                        .id("lyrics-karaoke-toggle")
+                        .occlude()
+                        .size(s(36.0, scale))
+                        .rounded(s(18.0, scale))
+                        .border_1()
+                        .border_color(if karaoke_enabled {
+                            theme::glass_rim_border()
+                        } else {
+                            theme::glass_border()
+                        })
+                        .shadow(vec![theme::subtle_nav_shadow(scale)])
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(move |_, cx| {
+                            theme::TooltipPill::build(
+                                if karaoke_enabled {
+                                    "Karaoke On (Right-click for methods)"
+                                } else {
+                                    "Karaoke Off (Right-click for methods)"
+                                },
+                                scale,
+                                cx,
+                            )
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                            cx.stop_propagation();
+                            let next = !pop_for_mic_rmb.get();
+                            pop_for_mic_rmb.set(next);
+                            if next {
+                                picker_for_mic.set(false);
+                            }
+                            notify_mic_rmb(cx);
+                        })
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            karaoke_entity_toggle.update(cx, |s, cx| s.toggle_karaoke(cx));
+                        });
+                    theme::apply_smooth_button_bg(
+                        btn,
+                        "lyrics-karaoke-toggle",
+                        karaoke_enabled,
+                        theme::glass_surface(),
+                        theme::active_pill(),
+                        theme::glass_surface_hover(),
+                    )
+                    .child(
+                        svg()
+                            .path("icons/mic.svg")
+                            .size(s(17.0, scale))
+                            .text_color(if karaoke_enabled {
+                                theme::text_primary()
+                            } else {
+                                theme::text_secondary()
+                            }),
+                    )
+                }),
+        )
+        .when(picker_open, |col| {
+            col.child(render_lyrics_library_picker(
+                "loaded-lyrics-picker",
+                state_entity,
+                loaded_attempts,
+                Some(loaded_source),
+                title_input,
+                artist_input,
+                picker_cell.clone(),
+                on_notify.clone(),
+                scale,
+            ))
+        })
+        .when(karaoke_popover_open, |col| {
+            col.child(render_karaoke_quick_popover(
+                state_entity,
+                karaoke_method,
+                karaoke_status,
+                pop_toggle_cell.clone(),
+                open_karaoke_settings.clone(),
+                on_notify.clone(),
+                scale,
+            ))
+        })
+        .into_any_element()
+}
+
+fn render_karaoke_quick_popover(
+    state_entity: &Entity<EchoState>,
+    active_method: KaraokeMethod,
+    status: &KaraokeRuntimeStatus,
+    pop_cell: Rc<Cell<bool>>,
+    open_karaoke_settings: Option<OpenSettingsFn>,
+    on_notify: Rc<dyn Fn(&mut App) + 'static>,
+    scale: f32,
+) -> AnyElement {
+    let status_detail = match status {
+        KaraokeRuntimeStatus::Off => "Karaoke vocal removal is off.".to_string(),
+        KaraokeRuntimeStatus::DspActive(m) => format!("Active: {}", m.display_name()),
+        KaraokeRuntimeStatus::SearchingYtm => "Searching YouTube Music for instrumental...".to_string(),
+        KaraokeRuntimeStatus::YtmMatched { matched, .. } => {
+            format!("Playing YTM instrumental: {}", matched.title)
+        }
+        KaraokeRuntimeStatus::YtmFallbackDsp { reason, .. } => reason.clone(),
+        KaraokeRuntimeStatus::AiModelMissing => {
+            "MDX-Net AI model (~55 MB) not downloaded yet.".to_string()
+        }
+        KaraokeRuntimeStatus::AiDownloadingModel { progress } => {
+            format!("Downloading AI model... {}%", (progress * 100.0).round() as u32)
+        }
+        KaraokeRuntimeStatus::AiSeparating {
+            progress,
+            using_preview,
+            backend,
+        } => {
+            let prev = if *using_preview { " (DSP preview)" } else { "" };
+            format!(
+                "Separating ({backend}): {}%{prev}",
+                (progress * 100.0).round() as u32
+            )
+        }
+        KaraokeRuntimeStatus::AiReady { backend, .. } => {
+            format!("AI instrumental active ({backend})")
+        }
+        KaraokeRuntimeStatus::Error(err) => format!("Error: {err}"),
+    };
+    let show_download_ai = matches!(status, KaraokeRuntimeStatus::AiModelMissing);
+
+    div()
+        .id("karaoke-quick-popover")
+        .occlude()
+        .w(s(280.0, scale))
+        .p(s(12.0, scale))
+        .rounded(s(14.0, scale))
+        .bg(rgba(0x161922ea))
+        .border_1()
+        .border_color(theme::glass_rim_border())
+        .shadow(vec![theme::glass_shadow(scale)])
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .flex()
+        .flex_col()
+        .gap(s(8.0, scale))
+        .child(
+            div()
+                .text_size(s(12.5, scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_primary())
+                .child("Vocal Removal Method"),
+        )
+        .children(KaraokeMethod::all().into_iter().map(|method| {
+            let active = method == active_method;
+            let st = state_entity.clone();
+            let id = SharedString::from(format!("karaoke-pop-m-{method:?}"));
+            let btn = div()
+                .id(id.clone())
+                .w_full()
+                .px(s(10.0, scale))
+                .py(s(7.0, scale))
+                .rounded(s(10.0, scale))
+                .border_1()
+                .border_color(if active {
+                    theme::glass_rim_border()
+                } else {
+                    theme::glass_border()
+                })
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .gap(s(2.0, scale))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    st.update(cx, |s, cx| s.set_karaoke_method(method, cx));
+                })
+                .child(
+                    div()
+                        .text_size(s(12.0, scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child(method.display_name()),
+                )
+                .child(
+                    div()
+                        .text_size(s(10.5, scale))
+                        .text_color(theme::text_muted())
+                        .child(method.description()),
+                );
+            theme::apply_smooth_button_bg(
+                btn,
+                id,
+                active,
+                theme::glass_surface(),
+                theme::active_pill(),
+                theme::glass_surface_hover(),
+            )
+        }))
+        .child(
+            div()
+                .text_size(s(11.0, scale))
+                .text_color(theme::text_secondary())
+                .child(status_detail),
+        )
+        .when(show_download_ai, |col| {
+            let st = state_entity.clone();
+            col.child({
+                let btn = div()
+                    .id("karaoke-pop-dl-ai")
+                    .w_full()
+                    .py(s(6.0, scale))
+                    .rounded(s(10.0, scale))
+                    .border_1()
+                    .border_color(theme::glass_rim_border())
+                    .cursor_pointer()
+                    .flex()
+                    .justify_center()
+                    .text_size(s(11.5, scale))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_primary())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        st.update(cx, |s, cx| s.download_ai_karaoke_model(cx));
+                    })
+                    .child("Download MDX-Net Model (~55 MB)");
+                theme::apply_smooth_hover(
+                    btn,
+                    "karaoke-pop-dl-ai",
+                    theme::active_pill(),
+                    theme::glass_surface_hover(),
+                )
+            })
+        })
+        .when_some(open_karaoke_settings, |col, open_fn| {
+            let pop = pop_cell.clone();
+            let n = on_notify.clone();
+            col.child({
+                let btn = div()
+                    .id("karaoke-pop-open-settings")
+                    .w_full()
+                    .py(s(6.0, scale))
+                    .rounded(s(10.0, scale))
+                    .border_1()
+                    .border_color(theme::glass_border())
+                    .cursor_pointer()
+                    .flex()
+                    .justify_center()
+                    .text_size(s(11.5, scale))
+                    .text_color(theme::text_secondary())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        pop.set(false);
+                        n(cx);
+                        open_fn(cx);
+                    })
+                    .child("Open Karaoke Settings");
+                theme::apply_smooth_hover(
+                    btn,
+                    "karaoke-pop-open-settings",
+                    theme::glass_surface(),
+                    theme::active_pill(),
+                )
+            })
+        })
+        .into_any_element()
 }
 
 fn white_alpha(alpha: f32) -> Rgba {
@@ -2223,7 +3440,7 @@ fn wrap_text_rows(
     font_size: Pixels,
     max_width: Pixels,
     window: &Window,
-) -> Vec<(usize, usize, String)> {
+) -> Vec<LockedRow> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -2272,12 +3489,22 @@ fn wrap_text_rows(
         if measure(candidate) <= max_width {
             row_end = t1;
         } else {
-            rows.push((row_start, row_end, text[row_start..row_end].to_string()));
+            let slice = &text[row_start..row_end];
+            rows.push(LockedRow {
+                start_byte: row_start,
+                end_byte: row_end,
+                text: slice.to_string(),
+            });
             row_start = t0;
             row_end = t1;
         }
     }
-    rows.push((row_start, row_end, text[row_start..row_end].to_string()));
+    let slice = &text[row_start..row_end];
+    rows.push(LockedRow {
+        start_byte: row_start,
+        end_byte: row_end,
+        text: slice.to_string(),
+    });
     rows
 }
 
@@ -2299,392 +3526,701 @@ fn resolve_word_byte_ranges(text: &str, words: &[LyricWord]) -> Vec<(usize, usiz
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_lyric_line_text(
-    line: &LyricLine,
-    is_active: bool,
-    is_outgoing: bool,
-    ease_out: f32,
-    target_inactive_alpha: f32,
-    sync_kind: SyncKind,
-    pos_ms: u64,
-    wave_elapsed: f32,
-    avail_w: f32,
-    cfg: &LyricsSettings,
-    scale: f32,
-    window: &Window,
-) -> AnyElement {
-    let center = cfg.align == LyricsAlign::Center;
-    let base_inactive_color = white_alpha(target_inactive_alpha);
-    let active_mult = if cfg.stylized_animations {
-        1.0 + 0.06 * ease_out
-    } else {
-        1.0
-    };
-    let line_font_size_f = if is_active {
-        cfg.font_size * active_mult
-    } else if is_outgoing && cfg.stylized_animations {
-        cfg.font_size * (1.0 + 0.06 * (1.0 - ease_out))
-    } else {
-        cfg.font_size
-    };
-    let font_px = s(line_font_size_f, scale);
-    let line_h_f = f32::from(font_px) * 1.24;
-    let line_h = px(line_h_f);
-    let text_font = font(theme::FONT_FAMILY).bold();
-
-    let rows = wrap_text_rows(&line.text, &text_font, font_px, px(avail_w), window);
-    let row_count = rows.len().max(1);
-    let total_h = px((row_count as f32) * line_h_f + sf(4.0, scale));
-
-    let word_ranges = resolve_word_byte_ranges(&line.text, &line.words);
-    let has_word_timing = sync_kind == SyncKind::RichWord && cfg.word_sync && !word_ranges.is_empty();
-    let (sweep_byte_start, sweep_byte_end, word_frac) = if is_active && has_word_timing {
-        if let Some((b0, b1, w_start, w_end)) =
-            word_ranges.iter().copied().find(|w| pos_ms < w.3)
-        {
-            let dur = w_end.saturating_sub(w_start).max(120) as f32;
-            let frac = ((pos_ms.saturating_sub(w_start)) as f32 / dur).clamp(0.0, 1.0);
-            (b0, b1, frac)
-        } else {
-            (line.text.len(), line.text.len(), 1.0)
+fn active_window_in_row(
+    row_text: &str,
+    dim_line: &gpui::ShapedLine,
+    sweep_px: f32,
+    radius_px: f32,
+) -> (usize, usize) {
+    let mut win_s = row_text.len();
+    let mut win_e = 0usize;
+    let lo = sweep_px - radius_px;
+    let hi = sweep_px + radius_px;
+    for (b0, ch) in row_text.char_indices() {
+        let b1 = b0 + ch.len_utf8();
+        let mid = 0.5 * (f32::from(dim_line.x_for_index(b0)) + f32::from(dim_line.x_for_index(b1)));
+        if mid >= lo && mid <= hi {
+            win_s = win_s.min(b0);
+            win_e = win_e.max(b1);
         }
-    } else if is_active && sync_kind == SyncKind::Line && cfg.stylized_animations {
-        let dur = line.end_ms.saturating_sub(line.start_ms).max(400) as f32;
-        let frac = ((pos_ms.saturating_sub(line.start_ms)) as f32 / dur).clamp(0.0, 1.0);
-        (0, line.text.len(), frac)
+    }
+    if win_s >= win_e {
+        (0, 0)
     } else {
-        (line.text.len(), line.text.len(), 1.0)
-    };
+        (win_s, win_e)
+    }
+}
 
-    let show_glow = cfg.glow && cfg.theme != LyricsTheme::Minimal;
-    let glow_max_alpha = if matches!(cfg.theme, LyricsTheme::Hdr | LyricsTheme::Spotlight) {
-        0.22f32
+#[allow(clippy::too_many_arguments)]
+fn paint_subpixel_char(
+    ch_str: SharedString,
+    ch_len: usize,
+    ch_x: Pixels,
+    ch_y: Pixels,
+    ch_alpha: f32,
+    text_font: &gpui::Font,
+    paint_font_px: Pixels,
+    paint_line_h: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let sf = window.scale_factor().max(1.0);
+    let y_dev = f32::from(ch_y) * sf;
+    let y_floor = y_dev.floor();
+    let frac_y = y_dev - y_floor;
+    let make_run = |alpha: f32| TextRun {
+        len: ch_len,
+        font: text_font.clone(),
+        color: white_alpha(alpha).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    if frac_y <= 0.04 || frac_y >= 0.96 {
+        let snapped_y = px(y_dev.round() / sf);
+        let shape = window.text_system().shape_line(
+            ch_str,
+            paint_font_px,
+            &[make_run(ch_alpha)],
+            None,
+        );
+        let _ = shape.paint(point(ch_x, snapped_y), paint_line_h, window, cx);
     } else {
-        0.13f32
-    };
-    let stylized = cfg.stylized_animations;
-    let letter_wave = cfg.letter_wave;
-    let full_text_len = line.text.len();
+        let a_top = ch_alpha * (1.0 - frac_y).powf(0.5);
+        let a_bot = ch_alpha * frac_y.powf(0.5);
+        let y_top = px(y_floor / sf);
+        let y_bot = px((y_floor + 1.0) / sf);
+        let s_top = window.text_system().shape_line(
+            ch_str.clone(),
+            paint_font_px,
+            &[make_run(a_top)],
+            None,
+        );
+        let _ = s_top.paint(point(ch_x, y_top), paint_line_h, window, cx);
+        let s_bot = window.text_system().shape_line(
+            ch_str,
+            paint_font_px,
+            &[make_run(a_bot)],
+            None,
+        );
+        let _ = s_bot.paint(point(ch_x, y_bot), paint_line_h, window, cx);
+    }
+}
 
-    let inactive_line_alpha = if is_outgoing && stylized {
-        target_inactive_alpha + (1.0 - target_inactive_alpha) * (1.0 - ease_out)
-    } else if sync_kind == SyncKind::Plain {
-        0.92
-    } else {
-        target_inactive_alpha
-    };
+fn paint_lyric_block(
+    rows: Vec<LockedRow>,
+    text_font: gpui::Font,
+    fill: BlockFill,
+    params: PaintParams,
+    total_h: Pixels,
+) -> AnyElement {
+    div()
+        .w_full()
+        .h(total_h)
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    if rows.is_empty() {
+                        return;
+                    }
+                    let block_h = rows.len() as f32 * params.base_line_h_f;
+                    let paint_font_f = params.base_font_f * params.paint_scale;
+                    let paint_font_px = px(paint_font_f);
+                    let paint_line_h_f = params.base_line_h_f * params.paint_scale;
+                    let paint_line_h = px(paint_line_h_f);
+                    let y_offset =
+                        block_h * (1.0 - params.paint_scale) * 0.5 + params.stagger_dy;
 
-    let main_el: AnyElement = if is_active {
-        let rows_paint = rows;
-        let font_paint = text_font.clone();
-        div()
-            .w_full()
-            .h(total_h)
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, cx| {
-                        let entry_alpha = if stylized { 0.45 + 0.55 * ease_out } else { 1.0 };
-                        let dim_alpha = 0.28f32;
-                        let dim_color: gpui::Hsla = white_alpha(dim_alpha).into();
-                        let bright_color: gpui::Hsla = white_alpha(entry_alpha).into();
-                        let glow_color: gpui::Hsla =
-                            white_alpha(glow_max_alpha * entry_alpha).into();
+                    let make_run = |len: usize, color: gpui::Hsla| TextRun {
+                        len,
+                        font: text_font.clone(),
+                        color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
 
-                        let mut global_char_idx = 0usize;
+                    let row_x_for = |w: Pixels, push_shift: f32| -> Pixels {
+                        let base = match params.align {
+                            RowAlign::Left => bounds.origin.x,
+                            RowAlign::Center => bounds.origin.x + (bounds.size.width - w) * 0.5,
+                            RowAlign::Right => bounds.origin.x + bounds.size.width - w,
+                        };
+                        base + px(push_shift)
+                    };
 
-                        for (row_idx, (row_start, row_end, row_text)) in
-                            rows_paint.iter().enumerate()
-                        {
-                            let len = row_text.len();
-                            if len == 0 {
-                                continue;
-                            }
-                            let display: SharedString = row_text.clone().into();
-                            let make_run = |color: gpui::Hsla| TextRun {
-                                len,
-                                font: font_paint.clone(),
-                                color,
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
+                    match &fill {
+                        BlockFill::Inactive(_) | BlockFill::Crossfade { .. } => {
+                            let eff_alpha = match fill {
+                                BlockFill::Inactive(a) => a,
+                                BlockFill::Crossfade { from_a, to_a, t } => {
+                                    from_a + (to_a - from_a) * t.clamp(0.0, 1.0)
+                                }
+                                BlockFill::Sweep { .. } => 1.0,
                             };
-
-                            let dim_line = window.text_system().shape_line(
-                                display.clone(),
-                                font_px,
-                                &[make_run(dim_color)],
-                                None,
-                            );
-                            let row_x = if center {
-                                bounds.origin.x + (bounds.size.width - dim_line.width) * 0.5
-                            } else {
-                                bounds.origin.x
-                            };
-                            let row_y = bounds.origin.y + px(row_idx as f32 * line_h_f);
-
-                            let word_lift = if stylized && has_word_timing {
-                                let t_lift = 1.0 - (1.0 - word_frac).powi(2);
-                                -1.4 * scale * t_lift
-                            } else {
-                                0.0
-                            };
-
-                            let sweep_px = if (!stylized && !has_word_timing)
-                                || *row_end <= sweep_byte_start
-                            {
-                                f32::from(dim_line.width) + 24.0
-                            } else if *row_start >= sweep_byte_end {
-                                -1.0
-                            } else {
-                                let local_s = sweep_byte_start.saturating_sub(*row_start).min(len);
-                                let local_e = sweep_byte_end.saturating_sub(*row_start).min(len);
-                                let x0 = f32::from(dim_line.x_for_index(local_s));
-                                let x1 = f32::from(dim_line.x_for_index(local_e));
-                                x0 + (x1 - x0) * word_frac
-                            };
-
-                            if letter_wave {
-                                // Gentle per-character wave weighted on the currently sung region.
-                                let row_char_offsets: Vec<(usize, usize, char)> = row_text
-                                    .char_indices()
-                                    .map(|(b0, ch)| (b0, b0 + ch.len_utf8(), ch))
-                                    .collect();
-                                for (b0, b1, ch) in row_char_offsets {
-                                    let gb = *row_start + b0;
-                                    let x_left = dim_line.x_for_index(b0);
-                                    let x_right = dim_line.x_for_index(b1);
-                                    let mid_x = f32::from(x_left + x_right) * 0.5;
-                                    let sweep_t = if !stylized && !has_word_timing {
-                                        1.0
-                                    } else {
-                                        ((sweep_px - mid_x + 11.0) / 22.0).clamp(0.0, 1.0)
-                                    };
-
-                                    let wave_env = if has_word_timing {
-                                        if gb >= sweep_byte_start && gb < sweep_byte_end {
-                                            (word_frac * std::f32::consts::PI).sin()
-                                        } else {
-                                            0.0
-                                        }
-                                    } else {
-                                        let pos_norm = gb as f32 / full_text_len.max(1) as f32;
-                                        (-(pos_norm - word_frac).powi(2) * 18.0).exp()
-                                    };
-                                    let dy = ((wave_elapsed * 2.6)
-                                        - (global_char_idx as f32 * 0.28))
-                                        .sin()
-                                        * (1.2 * scale)
-                                        * wave_env;
-                                    global_char_idx += 1;
-
-                                    let mut ch_buf = [0u8; 4];
-                                    let ch_str: SharedString =
-                                        ch.encode_utf8(&mut ch_buf).to_string().into();
-                                    let ch_len = ch_str.len();
-                                    let ch_alpha =
-                                        dim_alpha + (entry_alpha - dim_alpha) * sweep_t;
-                                    let ch_origin = point(
-                                        row_x + x_left,
-                                        row_y + px(dy + word_lift * wave_env),
+                            let do_blur = params.blur_px > 0.3 && params.dist_abs <= 4;
+                            for (row_idx, row) in rows.iter().enumerate() {
+                                if row.text.is_empty() {
+                                    continue;
+                                }
+                                let display: SharedString = row.text.clone().into();
+                                let row_y =
+                                    bounds.origin.y + px(y_offset + row_idx as f32 * paint_line_h_f);
+                                if do_blur {
+                                    let r = params.blur_px * params.ui_scale * 0.9;
+                                    let center_col: gpui::Hsla =
+                                        white_alpha(eff_alpha * 0.40).into();
+                                    let tap_col: gpui::Hsla = white_alpha(eff_alpha * 0.22).into();
+                                    let c_shape = window.text_system().shape_line(
+                                        display.clone(),
+                                        paint_font_px,
+                                        &[make_run(row.text.len(), center_col)],
+                                        None,
                                     );
+                                    let row_x = row_x_for(c_shape.width, 0.0);
+                                    let t_shape = window.text_system().shape_line(
+                                        display,
+                                        paint_font_px,
+                                        &[make_run(row.text.len(), tap_col)],
+                                        None,
+                                    );
+                                    let d = r * 0.5;
+                                    for (ox, oy) in [(-d, -d), (d, -d), (-d, d), (d, d)] {
+                                        let _ = t_shape.paint(
+                                            point(row_x + px(ox), row_y + px(oy)),
+                                            paint_line_h,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                    let _ =
+                                        c_shape.paint(point(row_x, row_y), paint_line_h, window, cx);
+                                } else {
+                                    let col: gpui::Hsla = white_alpha(eff_alpha).into();
+                                    let shaped = window.text_system().shape_line(
+                                        display,
+                                        paint_font_px,
+                                        &[make_run(row.text.len(), col)],
+                                        None,
+                                    );
+                                    let row_x = row_x_for(shaped.width, 0.0);
+                                    let _ =
+                                        shaped.paint(point(row_x, row_y), paint_line_h, window, cx);
+                                }
+                            }
+                        }
+                        BlockFill::Sweep {
+                            unswept_alpha,
+                            bright_alpha,
+                            mode,
+                        } => {
+                            let dim_color: gpui::Hsla = white_alpha(*unswept_alpha).into();
+                            let bright_color: gpui::Hsla = white_alpha(*bright_alpha).into();
+                            let glow_color: gpui::Hsla =
+                                white_alpha(params.glow_alpha * 0.35 * *bright_alpha).into();
 
-                                    if show_glow && sweep_t > 0.08 {
-                                        let g_run = TextRun {
-                                            len: ch_len,
-                                            font: font_paint.clone(),
-                                            color: white_alpha(
-                                                glow_max_alpha * entry_alpha * sweep_t,
-                                            )
-                                            .into(),
-                                            background_color: None,
-                                            underline: None,
-                                            strikethrough: None,
-                                        };
-                                        let g_shape = window.text_system().shape_line(
-                                            ch_str.clone(),
-                                            font_px,
-                                            &[g_run],
+                            let shaped_dims: Vec<gpui::ShapedLine> = rows
+                                .iter()
+                                .map(|r| {
+                                    window.text_system().shape_line(
+                                        r.text.clone().into(),
+                                        paint_font_px,
+                                        &[make_run(r.text.len(), dim_color)],
+                                        None,
+                                    )
+                                })
+                                .collect();
+
+                            let line_row_fills: Option<Vec<f32>> = match mode {
+                                SweepMode::Line { frac } => {
+                                    let widths: Vec<f32> =
+                                        shaped_dims.iter().map(|s| f32::from(s.width)).collect();
+                                    Some(lyrics_motion::row_fills(&widths, *frac))
+                                }
+                                SweepMode::Word { .. } => None,
+                            };
+
+                            let glow_r = (params.glow_radius * 0.25 * params.ui_scale).min(4.0);
+                            let sf = window.scale_factor().max(1.0);
+                            let mut global_char_idx = 0usize;
+
+                            let cur_word_in_line = match mode {
+                                SweepMode::Word { word_spans, pos_ms } => {
+                                    word_spans.iter().copied().find(|w| *pos_ms < w.3 as f64)
+                                }
+                                SweepMode::Line { .. } => None,
+                            };
+
+                            for (row_idx, (row, dim_line)) in
+                                rows.iter().zip(shaped_dims.iter()).enumerate()
+                            {
+                                let len = row.text.len();
+                                if len == 0 {
+                                    continue;
+                                }
+                                let raw_row_y = f32::from(bounds.origin.y)
+                                    + y_offset
+                                    + row_idx as f32 * paint_line_h_f;
+                                let row_y = px((raw_row_y * sf).floor() / sf);
+                                let dim_w = f32::from(dim_line.width);
+
+                                let row_bounce_words: Vec<(usize, usize, u64, u64)> = match mode {
+                                    SweepMode::Word { word_spans, pos_ms }
+                                        if params.stylized && params.lift_px > 0.0 =>
+                                    {
+                                        word_spans
+                                            .iter()
+                                            .copied()
+                                            .filter(|&(wb0, wb1, ws, we)| {
+                                                wb1 > row.start_byte
+                                                    && wb0 < row.end_byte
+                                                    && lyrics_motion::word_bounce_envelope(
+                                                        *pos_ms, ws, we,
+                                                    ) > 0.001
+                                            })
+                                            .collect()
+                                    }
+                                    _ => Vec::new(),
+                                };
+
+                                let (sweep_px, mut win_s, mut win_e, push_word) = match mode {
+                                    SweepMode::Word { pos_ms, .. } => {
+                                        if let Some((wb0, wb1, ws, we)) = cur_word_in_line {
+                                            let dur = we.saturating_sub(ws).max(120) as f64;
+                                            let frac = ((*pos_ms - ws as f64) / dur)
+                                                .clamp(0.0, 1.0)
+                                                as f32;
+                                            if row.end_byte <= wb0 {
+                                                (dim_w + 24.0, len, len, None)
+                                            } else if row.start_byte >= wb1 {
+                                                (-1.0, 0, 0, None)
+                                            } else {
+                                                let ls = wb0
+                                                    .saturating_sub(row.start_byte)
+                                                    .min(len);
+                                                let le = wb1
+                                                    .saturating_sub(row.start_byte)
+                                                    .min(len);
+                                                let x0 = f32::from(dim_line.x_for_index(ls));
+                                                let x1 = f32::from(dim_line.x_for_index(le));
+                                                (
+                                                    x0 + (x1 - x0) * frac,
+                                                    ls,
+                                                    le,
+                                                    Some((ls, le, frac)),
+                                                )
+                                            }
+                                        } else {
+                                            (dim_w + 24.0, len, len, None)
+                                        }
+                                    }
+                                    SweepMode::Line { .. } => {
+                                        let fill_px = line_row_fills
+                                            .as_ref()
+                                            .and_then(|v| v.get(row_idx).copied())
+                                            .unwrap_or(0.0);
+                                        if fill_px >= dim_w - 0.5 {
+                                            (dim_w + 24.0, len, len, None)
+                                        } else if fill_px <= 0.01 {
+                                            (-1.0, 0, 0, None)
+                                        } else {
+                                            let (ws, we) = active_window_in_row(
+                                                &row.text,
+                                                dim_line,
+                                                fill_px,
+                                                1.5 * paint_font_f,
+                                            );
+                                            (fill_px, ws, we, None)
+                                        }
+                                    }
+                                };
+
+                                if !row_bounce_words.is_empty() {
+                                    if push_word.is_none() {
+                                        win_s = len;
+                                        win_e = 0;
+                                    }
+                                    for &(wb0, wb1, _, _) in &row_bounce_words {
+                                        let ls = wb0.saturating_sub(row.start_byte).min(len);
+                                        let le = wb1.saturating_sub(row.start_byte).min(len);
+                                        if ls < le {
+                                            win_s = win_s.min(ls);
+                                            win_e = win_e.max(le);
+                                        }
+                                    }
+                                }
+
+                                if sweep_px < 0.0 && row_bounce_words.is_empty() {
+                                    let row_x = row_x_for(dim_line.width, 0.0);
+                                    let _ =
+                                        dim_line.paint(point(row_x, row_y), paint_line_h, window, cx);
+                                    global_char_idx += row.text.chars().count();
+                                    continue;
+                                }
+
+                                let display: SharedString = row.text.clone().into();
+                                let bright_line = window.text_system().shape_line(
+                                    display.clone(),
+                                    paint_font_px,
+                                    &[make_run(len, bright_color)],
+                                    None,
+                                );
+
+                                if sweep_px >= dim_w + 1.0
+                                    && win_s >= len
+                                    && row_bounce_words.is_empty()
+                                {
+                                    let row_x = row_x_for(dim_line.width, 0.0);
+                                    if params.glow && params.glow_alpha > 0.0 {
+                                        let glow_line = window.text_system().shape_line(
+                                            display,
+                                            paint_font_px,
+                                            &[make_run(len, glow_color)],
                                             None,
                                         );
-                                        for (ox, oy) in
-                                            [(-1.6, 0.0), (1.6, 0.0), (0.0, -1.6), (0.0, 1.6)]
-                                        {
-                                            let _ = g_shape.paint(
-                                                point(ch_origin.x + px(ox), ch_origin.y + px(oy)),
-                                                line_h,
+                                        for (ox, oy) in [
+                                            (-glow_r, 0.0),
+                                            (glow_r, 0.0),
+                                            (0.0, -glow_r),
+                                            (0.0, glow_r),
+                                        ] {
+                                            let _ = glow_line.paint(
+                                                point(row_x + px(ox), row_y + px(oy)),
+                                                paint_line_h,
                                                 window,
                                                 cx,
                                             );
                                         }
                                     }
-
-                                    let c_run = TextRun {
-                                        len: ch_len,
-                                        font: font_paint.clone(),
-                                        color: white_alpha(ch_alpha).into(),
-                                        background_color: None,
-                                        underline: None,
-                                        strikethrough: None,
-                                    };
-                                    let c_shape = window.text_system().shape_line(
-                                        ch_str,
-                                        font_px,
-                                        &[c_run],
-                                        None,
-                                    );
-                                    let _ = c_shape.paint(ch_origin, line_h, window, cx);
-                                }
-                                continue;
-                            }
-
-                            let paint_y = row_y + px(word_lift * 0.45);
-                            let _ = dim_line.paint(point(row_x, paint_y), line_h, window, cx);
-
-                            if sweep_px > 0.0 {
-                                if show_glow {
-                                    let glow_w = (sweep_px + 14.0).max(0.0);
-                                    let glow_mask = ContentMask {
-                                        bounds: Bounds {
-                                            origin: point(row_x - px(6.0), paint_y - px(6.0)),
-                                            size: size(px(glow_w), px(line_h_f + 12.0)),
-                                        },
-                                    };
-                                    let glow_line = window.text_system().shape_line(
-                                        display.clone(),
-                                        font_px,
-                                        &[make_run(glow_color)],
-                                        None,
-                                    );
-                                    window.with_content_mask(Some(glow_mask), |window| {
-                                        for (ox, oy) in [
-                                            (-1.8, 0.0),
-                                            (1.8, 0.0),
-                                            (0.0, -1.8),
-                                            (0.0, 1.8),
-                                            (-3.2, 0.0),
-                                            (3.2, 0.0),
-                                        ] {
-                                            let _ = glow_line.paint(
-                                                point(row_x + px(ox), paint_y + px(oy)),
-                                                line_h,
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    });
-                                }
-
-                                let bright_w = (sweep_px + 2.0).max(0.0);
-                                let bright_mask = ContentMask {
-                                    bounds: Bounds {
-                                        origin: point(row_x - px(2.0), paint_y - px(2.0)),
-                                        size: size(px(bright_w), px(line_h_f + 4.0)),
-                                    },
-                                };
-                                let bright_line = window.text_system().shape_line(
-                                    display.clone(),
-                                    font_px,
-                                    &[make_run(bright_color)],
-                                    None,
-                                );
-                                window.with_content_mask(Some(bright_mask), |window| {
                                     let _ = bright_line.paint(
-                                        point(row_x, paint_y),
-                                        line_h,
+                                        point(row_x, row_y),
+                                        paint_line_h,
                                         window,
                                         cx,
                                     );
-                                });
+                                    global_char_idx += row.text.chars().count();
+                                    continue;
+                                }
 
-                                // Soft multi-step feathered leading edge slices cleanly through glyphs.
-                                let feather_slices = [
-                                    (0.0f32, 4.0f32, 0.78f32),
-                                    (4.0, 5.0, 0.56),
-                                    (9.0, 6.0, 0.36),
-                                    (15.0, 7.0, 0.20),
-                                ];
-                                for (dx, slice_w, alpha) in feather_slices {
-                                    let slice_color: gpui::Hsla =
-                                        white_alpha(alpha * entry_alpha).into();
-                                    let slice_line = window.text_system().shape_line(
-                                        display.clone(),
-                                        font_px,
-                                        &[make_run(slice_color)],
-                                        None,
-                                    );
-                                    let slice_mask = ContentMask {
+                                let has_win = win_s < win_e;
+                                let (tp, push_total) = if params.stylized
+                                    && params.word_push
+                                    && let Some((ps, pe, wf)) = push_word
+                                {
+                                    let env = smoothstep(0.0, 0.25, wf)
+                                        * (1.0 - smoothstep(0.85, 1.0, wf));
+                                    let tp = 0.035 * paint_font_f * env;
+                                    let n_chars = row.text[ps..pe].chars().count();
+                                    let max_push = 0.18 * paint_font_f;
+                                    let pt =
+                                        ((n_chars.saturating_sub(1)) as f32 * tp).min(max_push);
+                                    (tp, pt)
+                                } else {
+                                    (0.0, 0.0)
+                                };
+
+                                let align_shift = match params.align {
+                                    RowAlign::Left => 0.0,
+                                    RowAlign::Center => -push_total * 0.5,
+                                    RowAlign::Right => -push_total,
+                                };
+                                let row_x = row_x_for(dim_line.width, align_shift);
+                                let x_ws = f32::from(dim_line.x_for_index(win_s));
+                                let x_we = f32::from(dim_line.x_for_index(win_e));
+
+                                if win_s > 0 {
+                                    let before_mask = ContentMask {
                                         bounds: Bounds {
-                                            origin: point(
-                                                row_x + px(sweep_px + dx),
-                                                paint_y - px(2.0),
-                                            ),
-                                            size: size(px(slice_w), px(line_h_f + 4.0)),
+                                            origin: point(row_x - px(4.0), row_y - px(6.0)),
+                                            size: size(px(x_ws + 4.0), px(paint_line_h_f + 12.0)),
                                         },
                                     };
-                                    window.with_content_mask(Some(slice_mask), |window| {
-                                        let _ = slice_line.paint(
-                                            point(row_x, paint_y),
-                                            line_h,
+                                    window.with_content_mask(Some(before_mask), |window| {
+                                        if params.glow && params.glow_alpha > 0.0 {
+                                            let glow_line = window.text_system().shape_line(
+                                                display.clone(),
+                                                paint_font_px,
+                                                &[make_run(len, glow_color)],
+                                                None,
+                                            );
+                                            for (ox, oy) in [
+                                                (-glow_r, 0.0),
+                                                (glow_r, 0.0),
+                                                (0.0, -glow_r),
+                                                (0.0, glow_r),
+                                            ] {
+                                                let _ = glow_line.paint(
+                                                    point(row_x + px(ox), row_y + px(oy)),
+                                                    paint_line_h,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                        let _ = bright_line.paint(
+                                            point(row_x, row_y),
+                                            paint_line_h,
                                             window,
                                             cx,
                                         );
                                     });
                                 }
+
+                                if has_win {
+                                    let prefix_chars = row.text[..win_s].chars().count();
+                                    let mut ch_buf = [0u8; 4];
+                                    for (j, (b0, ch)) in
+                                        row.text[win_s..win_e].char_indices().enumerate()
+                                    {
+                                        let gb0 = win_s + b0;
+                                        let gb1 = gb0 + ch.len_utf8();
+                                        let line_gb = row.start_byte + gb0;
+                                        let cx_l = f32::from(dim_line.x_for_index(gb0));
+                                        let cx_r = f32::from(dim_line.x_for_index(gb1));
+                                        let cx_mid = 0.5 * (cx_l + cx_r);
+
+                                        let (char_push, char_sweep) =
+                                            if let Some((ps, pe, _)) = push_word {
+                                                let cp = if gb0 < ps {
+                                                    0.0
+                                                } else if gb0 < pe {
+                                                    let j_push = row.text[ps..gb0].chars().count();
+                                                    (j_push as f32 * tp).min(push_total)
+                                                } else {
+                                                    push_total
+                                                };
+                                                let cs = if gb0 < ps {
+                                                    1.0
+                                                } else {
+                                                    ((sweep_px - cx_mid + 10.0) / 20.0)
+                                                        .clamp(0.0, 1.0)
+                                                };
+                                                (cp, cs)
+                                            } else if sweep_px >= dim_w + 1.0 {
+                                                (0.0, 1.0)
+                                            } else {
+                                                (
+                                                    0.0,
+                                                    ((sweep_px - cx_mid + 10.0) / 20.0)
+                                                        .clamp(0.0, 1.0),
+                                                )
+                                            };
+
+                                        let bounce_dy = if !params.stylized || params.lift_px <= 0.0
+                                        {
+                                            0.0
+                                        } else if let SweepMode::Word { pos_ms, .. } = mode {
+                                            if let Some((_, _, ws, we)) = row_bounce_words
+                                                .iter()
+                                                .copied()
+                                                .find(|&(wb0, wb1, _, _)| {
+                                                    line_gb >= wb0 && line_gb < wb1
+                                                })
+                                            {
+                                                -params.lift_px
+                                                    * params.ui_scale
+                                                    * lyrics_motion::word_bounce_envelope(
+                                                        *pos_ms, ws, we,
+                                                    )
+                                            } else {
+                                                0.0
+                                            }
+                                        } else {
+                                            let dn = (cx_mid - sweep_px)
+                                                / (0.6 * paint_font_f).max(1.0);
+                                            -params.lift_px * params.ui_scale * (-dn * dn).exp()
+                                        };
+
+                                        let wave_dy = if params.letter_wave {
+                                            let wave_env = if let Some((_, _, wf)) = push_word {
+                                                (wf * std::f32::consts::PI).sin()
+                                            } else if matches!(mode, SweepMode::Word { .. }) {
+                                                0.0
+                                            } else {
+                                                let dn = (cx_mid - sweep_px)
+                                                    / (0.9 * paint_font_f).max(1.0);
+                                                (-dn * dn).exp()
+                                            };
+                                            let g_idx = global_char_idx + prefix_chars + j;
+                                            ((params.wave_elapsed * 2.6) - (g_idx as f32 * 0.28))
+                                                .sin()
+                                                * (1.2 * params.ui_scale)
+                                                * wave_env
+                                        } else {
+                                            0.0
+                                        };
+
+                                        let ch_str: SharedString =
+                                            ch.encode_utf8(&mut ch_buf).to_string().into();
+                                        let ch_len = ch_str.len();
+                                        let ch_x = row_x + px(cx_l + char_push);
+                                        let ch_y = row_y + px(bounce_dy + wave_dy);
+                                        let ch_alpha = *unswept_alpha
+                                            + (*bright_alpha - *unswept_alpha) * char_sweep;
+
+                                        if params.glow && params.glow_alpha > 0.0 && char_sweep > 0.08
+                                        {
+                                            let g_alpha = params.glow_alpha
+                                                * 0.45
+                                                * *bright_alpha
+                                                * char_sweep;
+                                            for ox in [-glow_r * 0.6, glow_r * 0.6] {
+                                                paint_subpixel_char(
+                                                    ch_str.clone(),
+                                                    ch_len,
+                                                    ch_x + px(ox),
+                                                    ch_y,
+                                                    g_alpha,
+                                                    &text_font,
+                                                    paint_font_px,
+                                                    paint_line_h,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        }
+
+                                        paint_subpixel_char(
+                                            ch_str,
+                                            ch_len,
+                                            ch_x,
+                                            ch_y,
+                                            ch_alpha,
+                                            &text_font,
+                                            paint_font_px,
+                                            paint_line_h,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }
+
+                                if win_e < len {
+                                    let after_x = row_x + px(push_total);
+                                    let mask_x = row_x + px(x_we + push_total);
+                                    let mask_w = (dim_w - x_we + 8.0).max(0.0);
+                                    let after_mask = ContentMask {
+                                        bounds: Bounds {
+                                            origin: point(mask_x, row_y - px(6.0)),
+                                            size: size(px(mask_w), px(paint_line_h_f + 12.0)),
+                                        },
+                                    };
+                                    window.with_content_mask(Some(after_mask), |window| {
+                                        let _ = dim_line.paint(
+                                            point(after_x, row_y),
+                                            paint_line_h,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+
+                                global_char_idx += row.text.chars().count();
                             }
                         }
-                    },
-                )
-                .size_full(),
+                    }
+                },
             )
-            .into_any_element()
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_lyric_line_text(
+    line: &LyricLine,
+    locked: &LockedLayout,
+    is_active: bool,
+    dist_abs: usize,
+    depth: Depth,
+    line_align: RowAlign,
+    stagger_dy: f32,
+    activated_at: Option<Instant>,
+    motion: &ThemeMotion,
+    sync_kind: SyncKind,
+    pos_ms: u64,
+    smooth_pos_ms: f64,
+    wave_elapsed: f32,
+    base_font_f: f32,
+    bg_font_f: f32,
+    text_font: &gpui::Font,
+    bg_font: &gpui::Font,
+    cfg: &LyricsSettings,
+    scale: f32,
+) -> AnyElement {
+    let base_line_h_f = base_font_f * 1.24;
+    let row_count = locked.rows.len().max(1);
+    let total_h = px((row_count as f32) * base_line_h_f + sf(4.0, scale));
+
+    let word_spans = if sync_kind == SyncKind::RichWord && cfg.word_sync && !line.words.is_empty()
+    {
+        resolve_word_byte_ranges(&line.text, &line.words)
     } else {
-        let rows_paint = rows;
-        let font_paint = text_font;
-        div()
-            .w_full()
-            .h(total_h)
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, cx| {
-                        let line_color: gpui::Hsla = white_alpha(inactive_line_alpha).into();
-                        for (row_idx, (_, _, row_text)) in rows_paint.iter().enumerate() {
-                            if row_text.is_empty() {
-                                continue;
-                            }
-                            let run = TextRun {
-                                len: row_text.len(),
-                                font: font_paint.clone(),
-                                color: line_color,
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            };
-                            let shaped = window.text_system().shape_line(
-                                row_text.clone().into(),
-                                font_px,
-                                &[run],
-                                None,
-                            );
-                            let row_x = if center {
-                                bounds.origin.x + (bounds.size.width - shaped.width) * 0.5
-                            } else {
-                                bounds.origin.x
-                            };
-                            let row_y = bounds.origin.y + px(row_idx as f32 * line_h_f);
-                            let _ = shaped.paint(point(row_x, row_y), line_h, window, cx);
-                        }
-                    },
-                )
-                .size_full(),
-            )
-            .into_any_element()
+        Vec::new()
     };
 
-    let bg_vocals = if cfg.show_background_vocals {
-        line.background_text.clone()
+    let main_fill = if sync_kind == SyncKind::Plain || !is_active {
+        BlockFill::Inactive(depth.alpha)
+    } else if !motion.sweep && motion.crossfade_ms > 0.0 {
+        let cf_t = activated_at
+            .map(|t0| (t0.elapsed().as_secs_f32() * 1000.0 / motion.crossfade_ms.max(1.0)).clamp(0.0, 1.0))
+            .unwrap_or(1.0);
+        BlockFill::Crossfade {
+            from_a: motion.unswept_alpha,
+            to_a: depth.alpha,
+            t: motion.focus_curve.ease(cf_t),
+        }
+    } else if !word_spans.is_empty() {
+        BlockFill::Sweep {
+            unswept_alpha: motion.unswept_alpha,
+            bright_alpha: depth.alpha,
+            mode: SweepMode::Word {
+                word_spans,
+                pos_ms: smooth_pos_ms,
+            },
+        }
+    } else if sync_kind == SyncKind::Line || (sync_kind == SyncKind::RichWord && !cfg.word_sync) {
+        let dur = line.end_ms.saturating_sub(line.start_ms).max(400) as f64;
+        let frac = ((smooth_pos_ms - line.start_ms as f64) / dur).clamp(0.0, 1.0) as f32;
+        BlockFill::Sweep {
+            unswept_alpha: motion.unswept_alpha,
+            bright_alpha: depth.alpha,
+            mode: SweepMode::Line { frac },
+        }
+    } else {
+        BlockFill::Inactive(depth.alpha)
+    };
+
+    let main_params = PaintParams {
+        align: line_align,
+        base_font_f,
+        base_line_h_f,
+        paint_scale: depth.scale,
+        blur_px: depth.blur,
+        dist_abs,
+        stagger_dy,
+        glow: cfg.glow && motion.glow_alpha > 0.0,
+        glow_alpha: motion.glow_alpha,
+        glow_radius: motion.glow_radius,
+        lift_px: motion.lift_px * cfg.bounce_level.clamp(0.0, 3.0),
+        word_push: motion.word_push,
+        stylized: cfg.stylized_animations,
+        letter_wave: cfg.letter_wave,
+        wave_elapsed,
+        ui_scale: scale,
+    };
+
+    let main_el = paint_lyric_block(
+        locked.rows.clone(),
+        text_font.clone(),
+        main_fill,
+        main_params,
+        total_h,
+    );
+
+    let bg_display = if cfg.show_background_vocals {
+        locked.bg_display.clone()
     } else {
         None
     };
@@ -2699,70 +4235,174 @@ fn render_lyric_line_text(
         None
     };
 
-    if bg_vocals.is_some() || roman_text.is_some() || trans_text.is_some() {
+    if bg_display.is_some() || roman_text.is_some() || trans_text.is_some() {
+        let base_inactive_color = white_alpha(depth.alpha);
+        let bg_align = if cfg.theme == LyricsTheme::AppleMusic {
+            RowAlign::Right
+        } else {
+            line_align
+        };
+
+        let bg_el: Option<AnyElement> = bg_display.map(|bg_txt| {
+            let bg_line_h_f = bg_font_f * 1.24;
+            let bg_row_count = locked.bg_rows.len().max(1);
+            let bg_total_h = px((bg_row_count as f32) * bg_line_h_f + sf(2.0, scale));
+            let bg_own_active = line
+                .background_start_ms
+                .zip(line.background_end_ms)
+                .is_some_and(|(s, e)| pos_ms >= s && pos_ms < e);
+            let bg_unswept = motion.unswept_alpha * 0.85;
+            let bg_inactive = if is_active {
+                bg_unswept
+            } else {
+                depth.alpha * 0.85
+            };
+
+            let bg_fill = if !motion.sweep {
+                if bg_own_active || (is_active && pos_ms >= line.end_ms) {
+                    let t = line
+                        .background_start_ms
+                        .map(|s| ((pos_ms.saturating_sub(s)) as f32 / 250.0).clamp(0.0, 1.0))
+                        .unwrap_or_else(|| {
+                            ((pos_ms.saturating_sub(line.end_ms)) as f32 / 250.0).clamp(0.0, 1.0)
+                        });
+                    BlockFill::Crossfade {
+                        from_a: bg_inactive,
+                        to_a: 0.92,
+                        t,
+                    }
+                } else {
+                    BlockFill::Inactive(bg_inactive)
+                }
+            } else if !line.background_words.is_empty() && cfg.word_sync {
+                let bg_spans = resolve_word_byte_ranges(&bg_txt, &line.background_words);
+                let first_s = line.background_words.iter().map(|w| w.start_ms).min().unwrap_or(0);
+                let last_e = line.background_words.iter().map(|w| w.end_ms).max().unwrap_or(0);
+                if pos_ms < first_s {
+                    BlockFill::Inactive(bg_inactive)
+                } else if pos_ms >= last_e {
+                    BlockFill::Inactive(if is_active || bg_own_active { 0.92 } else { bg_inactive })
+                } else if !bg_spans.is_empty() {
+                    BlockFill::Sweep {
+                        unswept_alpha: bg_unswept,
+                        bright_alpha: 0.92,
+                        mode: SweepMode::Word {
+                            word_spans: bg_spans,
+                            pos_ms: smooth_pos_ms,
+                        },
+                    }
+                } else {
+                    BlockFill::Inactive(bg_inactive)
+                }
+            } else if let (Some(bs), Some(be)) =
+                (line.background_start_ms, line.background_end_ms)
+            {
+                if pos_ms >= bs && pos_ms < be {
+                    let dur = be.saturating_sub(bs).max(300) as f64;
+                    let frac = ((smooth_pos_ms - bs as f64) / dur).clamp(0.0, 1.0) as f32;
+                    BlockFill::Sweep {
+                        unswept_alpha: bg_unswept,
+                        bright_alpha: 0.92,
+                        mode: SweepMode::Line { frac },
+                    }
+                } else if pos_ms >= be && is_active {
+                    BlockFill::Inactive(0.92)
+                } else {
+                    BlockFill::Inactive(bg_inactive)
+                }
+            } else if is_active && pos_ms >= line.end_ms {
+                let t = ((pos_ms.saturating_sub(line.end_ms)) as f32 / 250.0).clamp(0.0, 1.0);
+                BlockFill::Crossfade {
+                    from_a: bg_unswept,
+                    to_a: 0.92,
+                    t,
+                }
+            } else {
+                BlockFill::Inactive(bg_inactive)
+            };
+
+            let bg_params = PaintParams {
+                align: bg_align,
+                base_font_f: bg_font_f,
+                base_line_h_f: bg_line_h_f,
+                paint_scale: 1.0,
+                blur_px: if bg_own_active { 0.0 } else { depth.blur },
+                dist_abs,
+                stagger_dy,
+                glow: cfg.glow && motion.glow_alpha > 0.0 && (is_active || bg_own_active),
+                glow_alpha: motion.glow_alpha * 0.7,
+                glow_radius: motion.glow_radius * 0.8,
+                lift_px: 0.0,
+                word_push: false,
+                stylized: cfg.stylized_animations,
+                letter_wave: false,
+                wave_elapsed,
+                ui_scale: scale,
+            };
+
+            paint_lyric_block(
+                locked.bg_rows.clone(),
+                bg_font.clone(),
+                bg_fill,
+                bg_params,
+                bg_total_h,
+            )
+        });
+
+        let align_text = |d: gpui::Div| -> gpui::Div {
+            match line_align {
+                RowAlign::Left => d,
+                RowAlign::Center => d.text_center(),
+                RowAlign::Right => d.text_right(),
+            }
+        };
+
         return div()
             .w_full()
             .flex()
             .flex_col()
             .gap(s(3.0, scale))
-            .when(center, |el| el.items_center())
-            .when(!center, |el| el.items_start())
-            .child(main_el)
-            .when_some(bg_vocals, |col, txt| {
-                col.child(
-                    div()
-                        .w_full()
-                        .text_size(s((cfg.font_size * 0.60).max(13.0), scale))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_active {
-                            theme::text_secondary()
-                        } else {
-                            base_inactive_color
-                        })
-                        .when(center, |el| el.text_center())
-                        .child(format!("({txt})")),
-                )
+            .map(|el| match line_align {
+                RowAlign::Left => el.items_start(),
+                RowAlign::Center => el.items_center(),
+                RowAlign::Right => el.items_end(),
             })
+            .child(main_el)
+            .when_some(bg_el, |col, bg| col.child(bg))
             .when_some(roman_text, |col, txt| {
                 col.child(
-                    div()
-                        .w_full()
-                        .text_size(s((cfg.font_size * 0.54).max(12.0), scale))
-                        .font_weight(FontWeight::NORMAL)
-                        .text_color(if is_active {
-                            theme::text_secondary()
-                        } else {
-                            base_inactive_color
-                        })
-                        .when(center, |el| el.text_center())
-                        .child(txt),
+                    align_text(
+                        div()
+                            .w_full()
+                            .text_size(s((cfg.font_size * 0.54).max(12.0), scale))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(if is_active {
+                                theme::text_secondary()
+                            } else {
+                                base_inactive_color
+                            }),
+                    )
+                    .child(txt),
                 )
             })
             .when_some(trans_text, |col, txt| {
                 col.child(
-                    div()
-                        .w_full()
-                        .text_size(s((cfg.font_size * 0.58).max(13.0), scale))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_active {
-                            rgba(0xC8D4FFEC)
-                        } else {
-                            rgba(0xC8D4FF55)
-                        })
-                        .when(center, |el| el.text_center())
-                        .child(txt),
+                    align_text(
+                        div()
+                            .w_full()
+                            .text_size(s((cfg.font_size * 0.58).max(13.0), scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_active {
+                                rgba(0xC8D4FFEC)
+                            } else {
+                                rgba(0xC8D4FF55)
+                            }),
+                    )
+                    .child(txt),
                 )
             })
             .into_any_element();
     }
 
     main_el
-}
-
-fn active_lyric_index(data: &LyricsData, pos_ms: u64) -> Option<usize> {
-    if data.sync_kind == SyncKind::Plain || data.lines.is_empty() {
-        return None;
-    }
-    let idx = data.lines.partition_point(|l| l.start_ms <= pos_ms);
-    if idx == 0 { None } else { Some(idx - 1) }
 }

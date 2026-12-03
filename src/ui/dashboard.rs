@@ -5,11 +5,12 @@ use gpui::{
     px, relative, svg,
 };
 
-use crate::models::{AlbumItem, ArtistItem, LoadState, Route, Track, format_duration};
+use crate::models::{AlbumItem, ArtistItem, CustomPlaylist, LoadState, Route, Track, format_duration};
 use crate::state::EchoState;
 use crate::ui::carousel::{
     CardHoverState, CarouselCardData, CarouselScrollState, ContextMenuItem, ContextMenuRequest,
-    HoverCardFn, OpenContextMenuFn, SectionStatus, render_carousel_section, render_grid_section,
+    HoverCardFn, OpenContextMenuFn, SectionStatus, append_playlist_menu_items,
+    render_carousel_section, render_grid_section,
 };
 use crate::ui::theme::{self, s};
 
@@ -142,6 +143,12 @@ fn render_home(
         }
     };
 
+    let custom_playlist_cards: Vec<CarouselCardData> = state
+        .custom_playlists
+        .iter()
+        .map(|pl| custom_playlist_to_card(state_entity, pl, &on_open_menu, cx))
+        .collect();
+
     let pad_x = if f32::from(viewport_width) < 700.0 {
         px(16.0)
     } else {
@@ -167,6 +174,17 @@ fn render_home(
             picks_status,
             scale,
         ))
+        .when(!custom_playlist_cards.is_empty(), |col| {
+            col.child(render_grid_section(
+                "home-custom-playlists",
+                "Your Playlists",
+                viewport_width,
+                hover_state,
+                on_hover_card,
+                SectionStatus::Ready(custom_playlist_cards),
+                scale,
+            ))
+        })
         .child(render_grid_section(
             "home-playlists",
             "Your Top Playlist",
@@ -282,6 +300,17 @@ fn render_saved(
     let state = state_entity.read(cx);
     let scale = state.ui_scale;
 
+    let custom_playlists_status = if state.custom_playlists.is_empty() {
+        SectionStatus::Empty("No custom playlists yet. Create one below or from any song's 3-dot menu.")
+    } else {
+        let cards = state
+            .custom_playlists
+            .iter()
+            .map(|pl| custom_playlist_to_card(state_entity, pl, &on_open_menu, cx))
+            .collect();
+        SectionStatus::Ready(cards)
+    };
+
     let songs_status = if state.saved_tracks.is_empty() {
         SectionStatus::Empty("No saved songs yet. Use Save on any song card or in the player bar.")
     } else {
@@ -320,6 +349,58 @@ fn render_saved(
         .flex()
         .flex_col()
         .gap(s(36.0, scale))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(s(10.0, scale))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(s(13.0, scale))
+                                .text_color(theme::text_muted())
+                                .child("Custom Playlists"),
+                        )
+                        .child({
+                            let entity = state_entity.clone();
+                            let btn = div()
+                                .id("saved-new-playlist-btn")
+                                .px(s(14.0, scale))
+                                .py(s(7.0, scale))
+                                .rounded(s(18.0, scale))
+                                .border_1()
+                                .border_color(theme::glass_border())
+                                .cursor_pointer()
+                                .text_size(s(13.0, scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .on_click(move |_, _, cx| {
+                                    entity.update(cx, |s, cx| s.request_create_playlist(None, cx));
+                                })
+                                .child("+ New Playlist");
+                            theme::apply_smooth_hover(
+                                btn,
+                                "saved-new-playlist-btn",
+                                theme::active_pill(),
+                                theme::glass_surface_hover(),
+                            )
+                        }),
+                )
+                .child(render_grid_section(
+                    "saved-custom-playlists",
+                    "Your Playlists",
+                    viewport_width,
+                    hover_state,
+                    on_hover_card,
+                    custom_playlists_status,
+                    scale,
+                )),
+        )
         .child(render_grid_section(
             "saved-songs",
             "Saved Songs",
@@ -441,6 +522,8 @@ fn render_search(
                             idx,
                             track,
                             true,
+                            false,
+                            None,
                             &on_open_menu,
                             scale,
                             cx,
@@ -610,6 +693,18 @@ fn render_collection_detail(
 ) -> AnyElement {
     let state = state_entity.read(cx);
     let scale = state.ui_scale;
+    let is_custom_playlist = album.id.starts_with("local-pl-");
+    let album = if is_custom_playlist {
+        state
+            .custom_playlists
+            .iter()
+            .find(|p| p.id == album.id)
+            .map(CustomPlaylist::to_album_item)
+            .unwrap_or(album)
+    } else {
+        album
+    };
+    let is_playlist = album.is_playlist;
     let is_saved = state.saved_album_ids.contains(&album.id);
     let cover_img = album
         .thumbnail_url
@@ -689,6 +784,8 @@ fn render_collection_detail(
                             idx,
                             track,
                             false,
+                            is_playlist,
+                            is_custom_playlist.then_some(album.id.as_str()),
                             &on_open_menu,
                             scale,
                             cx,
@@ -789,7 +886,15 @@ fn render_collection_detail(
                                             let entity = state_entity.clone();
                                             move |_, _, cx| {
                                                 entity.update(cx, |s, cx| {
-                                                    s.play_tracks_at(tracks.clone(), 0, cx);
+                                                    if is_playlist {
+                                                        s.play_playlist_tracks_at(
+                                                            tracks.clone(),
+                                                            0,
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        s.play_tracks_at(tracks.clone(), 0, cx);
+                                                    }
                                                 });
                                             }
                                         })
@@ -801,7 +906,34 @@ fn render_collection_detail(
                                         theme::glass_surface_hover(),
                                     ))
                                 })
-                                .child({
+                                .when(is_custom_playlist, |row| {
+                                    let entity = state_entity.clone();
+                                    let pl_id = album.id.clone();
+                                    let btn = div()
+                                        .id("collection-edit-playlist")
+                                        .px(s(18.0, scale))
+                                        .py(s(9.0, scale))
+                                        .rounded(s(20.0, scale))
+                                        .border_1()
+                                        .border_color(theme::glass_border())
+                                        .cursor_pointer()
+                                        .text_size(s(14.0, scale))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_primary())
+                                        .on_click(move |_, _, cx| {
+                                            entity.update(cx, |s, cx| {
+                                                s.request_edit_playlist(&pl_id, cx);
+                                            });
+                                        })
+                                        .child("Edit Playlist");
+                                    row.child(theme::apply_smooth_hover(
+                                        btn,
+                                        "collection-edit-playlist",
+                                        theme::glass_surface(),
+                                        theme::glass_surface_hover(),
+                                    ))
+                                })
+                                .when(!is_custom_playlist, |row| {
                                     let base_bg = if is_saved {
                                         theme::active_pill()
                                     } else {
@@ -828,12 +960,12 @@ fn render_collection_detail(
                                             }
                                         })
                                         .child(if is_saved { "Saved" } else { "Save" });
-                                    theme::apply_smooth_hover(
+                                    row.child(theme::apply_smooth_hover(
                                         btn,
                                         "collection-save-album",
                                         base_bg,
                                         theme::glass_surface_hover(),
-                                    )
+                                    ))
                                 })
                                 .child({
                                     let btn = div()
@@ -936,16 +1068,99 @@ fn track_to_card(
         on_more: Some(Box::new(move |pos, cx| {
             let q_entity = entity_for_menu.clone();
             let q_track = track_queue.clone();
+            let mut items = vec![ContextMenuItem {
+                label: "Add to Queue".into(),
+                on_click: Box::new(move |cx| {
+                    q_entity.update(cx, |s, cx| s.enqueue_track(q_track.clone(), cx));
+                }),
+            }];
+            append_playlist_menu_items(&mut items, &entity_for_menu, &track_queue, cx);
             menu_cb(
                 ContextMenuRequest {
                     title: title.clone(),
                     position: pos,
-                    items: vec![ContextMenuItem {
-                        label: "Add to Queue".into(),
-                        on_click: Box::new(move |cx| {
-                            q_entity.update(cx, |s, cx| s.enqueue_track(q_track.clone(), cx));
-                        }),
-                    }],
+                    items,
+                },
+                cx,
+            );
+        })),
+    }
+}
+
+fn custom_playlist_to_card(
+    state_entity: &Entity<EchoState>,
+    playlist: &CustomPlaylist,
+    on_open_menu: &OpenContextMenuFn,
+    cx: &App,
+) -> CarouselCardData {
+    let album = playlist.to_album_item();
+    let state = state_entity.read(cx);
+    let image = album
+        .thumbnail_url
+        .as_deref()
+        .and_then(|u| state.get_image(u));
+    let pl_id_play = playlist.id.clone();
+    let pl_id_edit = playlist.id.clone();
+    let pl_id_del = playlist.id.clone();
+    let pl_album_open = album.clone();
+    let pl_album_queue = album.clone();
+    let title = playlist.name.clone();
+    let menu_cb = on_open_menu.clone();
+    let entity_for_menu = state_entity.clone();
+
+    CarouselCardData {
+        id: playlist.id.clone(),
+        title: album.title,
+        subtitle: album.subtitle,
+        image,
+        is_saved: None,
+        on_open: {
+            let entity = state_entity.clone();
+            Box::new(move |cx| {
+                entity.update(cx, |s, cx| s.play_custom_playlist(&pl_id_play, 0, cx));
+            })
+        },
+        on_toggle_save: None,
+        on_more: Some(Box::new(move |pos, cx| {
+            let v_entity = entity_for_menu.clone();
+            let q_entity = entity_for_menu.clone();
+            let e_entity = entity_for_menu.clone();
+            let d_entity = entity_for_menu.clone();
+            let v_album = pl_album_open.clone();
+            let q_album = pl_album_queue.clone();
+            let e_id = pl_id_edit.clone();
+            let d_id = pl_id_del.clone();
+            menu_cb(
+                ContextMenuRequest {
+                    title: title.clone(),
+                    position: pos,
+                    items: vec![
+                        ContextMenuItem {
+                            label: "View Tracks".into(),
+                            on_click: Box::new(move |cx| {
+                                v_entity.update(cx, |s, cx| s.open_collection(v_album.clone(), cx));
+                            }),
+                        },
+                        ContextMenuItem {
+                            label: "Add to Queue".into(),
+                            on_click: Box::new(move |cx| {
+                                q_entity
+                                    .update(cx, |s, cx| s.enqueue_collection(q_album.clone(), cx));
+                            }),
+                        },
+                        ContextMenuItem {
+                            label: "Edit Playlist".into(),
+                            on_click: Box::new(move |cx| {
+                                e_entity.update(cx, |s, cx| s.request_edit_playlist(&e_id, cx));
+                            }),
+                        },
+                        ContextMenuItem {
+                            label: "Delete Playlist".into(),
+                            on_click: Box::new(move |cx| {
+                                d_entity.update(cx, |s, cx| s.delete_custom_playlist(&d_id, cx));
+                            }),
+                        },
+                    ],
                 },
                 cx,
             );
@@ -1031,6 +1246,8 @@ fn render_track_row(
     idx: usize,
     track: &Track,
     play_as_radio: bool,
+    play_as_playlist: bool,
+    custom_playlist_id: Option<&str>,
     on_open_menu: &OpenContextMenuFn,
     scale: f32,
     cx: &App,
@@ -1049,6 +1266,55 @@ fn render_track_row(
     let track_menu = track.clone();
     let menu_cb = on_open_menu.clone();
     let menu_entity = state_entity.clone();
+    let custom_pl_owned = custom_playlist_id.map(str::to_string);
+    let open_row_menu: std::rc::Rc<dyn Fn(gpui::Point<Pixels>, &mut App) + 'static> =
+        std::rc::Rc::new(move |pos, cx| {
+            let q_entity = menu_entity.clone();
+            let q_track = track_menu.clone();
+            let s_entity = menu_entity.clone();
+            let s_track = track_menu.clone();
+            let mut items = vec![
+                ContextMenuItem {
+                    label: "Add to Queue".into(),
+                    on_click: Box::new(move |cx| {
+                        q_entity.update(cx, |s, cx| s.enqueue_track(q_track.clone(), cx));
+                    }),
+                },
+                ContextMenuItem {
+                    label: if is_saved {
+                        "Remove from Saved".into()
+                    } else {
+                        "Save Song".into()
+                    },
+                    on_click: Box::new(move |cx| {
+                        s_entity.update(cx, |s, cx| s.toggle_save_track(s_track.clone(), cx));
+                    }),
+                },
+            ];
+            append_playlist_menu_items(&mut items, &menu_entity, &track_menu, cx);
+            if let Some(pl_id) = &custom_pl_owned {
+                let r_entity = menu_entity.clone();
+                let r_pl_id = pl_id.clone();
+                let r_track_id = track_menu.id.clone();
+                items.push(ContextMenuItem {
+                    label: "Remove from Playlist".into(),
+                    on_click: Box::new(move |cx| {
+                        r_entity.update(cx, |s, cx| {
+                            s.remove_track_from_custom_playlist(&r_pl_id, &r_track_id, cx);
+                        });
+                    }),
+                });
+            }
+            menu_cb(
+                ContextMenuRequest {
+                    title: track_menu.title.clone(),
+                    position: pos,
+                    items,
+                },
+                cx,
+            );
+        });
+    let open_row_menu_btn = open_row_menu.clone();
 
     let row_id = format!("{prefix}-{idx}-{}", track.id);
     let base_bg = if is_current {
@@ -1073,36 +1339,7 @@ fn render_track_row(
         .gap(s(10.0, scale))
         .on_mouse_down(gpui::MouseButton::Right, move |event, _, cx| {
             cx.stop_propagation();
-            let q_entity = menu_entity.clone();
-            let q_track = track_menu.clone();
-            let s_entity = menu_entity.clone();
-            let s_track = track_menu.clone();
-            menu_cb(
-                ContextMenuRequest {
-                    title: track_menu.title.clone(),
-                    position: event.position,
-                    items: vec![
-                        ContextMenuItem {
-                            label: "Add to Queue".into(),
-                            on_click: Box::new(move |cx| {
-                                q_entity.update(cx, |s, cx| s.enqueue_track(q_track.clone(), cx));
-                            }),
-                        },
-                        ContextMenuItem {
-                            label: if is_saved {
-                                "Remove from Saved".into()
-                            } else {
-                                "Save Song".into()
-                            },
-                            on_click: Box::new(move |cx| {
-                                s_entity
-                                    .update(cx, |s, cx| s.toggle_save_track(s_track.clone(), cx));
-                            }),
-                        },
-                    ],
-                },
-                cx,
-            );
+            open_row_menu(event.position, cx);
         })
         .on_click({
             let entity = state_entity.clone();
@@ -1110,6 +1347,10 @@ fn render_track_row(
                 if play_as_radio {
                     entity.update(cx, |s, cx| {
                         s.play_track_with_radio(track_single.clone(), cx);
+                    });
+                } else if play_as_playlist {
+                    entity.update(cx, |s, cx| {
+                        s.play_playlist_tracks_at(tracks_vec.clone(), idx, cx);
                     });
                 } else {
                     entity.update(cx, |s, cx| s.play_tracks_at(tracks_vec.clone(), idx, cx));
@@ -1246,6 +1487,33 @@ fn render_track_row(
                                     "icons/save.svg"
                                 })
                                 .size(s(16.0, scale))
+                                .text_color(theme::text_primary()),
+                        )
+                })
+                .child({
+                    let m_id = format!("{prefix}-more-{idx}");
+                    let btn = div()
+                        .id(SharedString::from(m_id.clone()))
+                        .size(s(32.0, scale))
+                        .rounded(s(16.0, scale))
+                        .bg(theme::glass_surface())
+                        .border_1()
+                        .border_color(theme::glass_border())
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(move |_, cx| theme::TooltipPill::build("More", scale, cx))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |event, _, cx| {
+                            cx.stop_propagation();
+                            open_row_menu_btn(event.position(), cx);
+                        });
+                    theme::with_smooth_hover(btn, m_id, theme::glass_surface_hover(), s(16.0, scale))
+                        .child(
+                            svg()
+                                .path("icons/more.svg")
+                                .size(s(15.0, scale))
                                 .text_color(theme::text_primary()),
                         )
                 })

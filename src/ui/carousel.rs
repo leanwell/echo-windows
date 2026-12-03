@@ -10,8 +10,43 @@ use gpui::{
     linear_gradient, point, px, relative, rgba, svg,
 };
 
+use crate::models::Track;
+use crate::state::EchoState;
 use crate::ui::motion;
 use crate::ui::theme::{self, s, sf};
+
+pub fn append_playlist_menu_items(
+    items: &mut Vec<ContextMenuItem>,
+    state_entity: &gpui::Entity<EchoState>,
+    track: &Track,
+    cx: &App,
+) {
+    let new_entity = state_entity.clone();
+    let new_track = track.clone();
+    items.push(ContextMenuItem {
+        label: "New Playlist...".into(),
+        on_click: Box::new(move |cx| {
+            new_entity.update(cx, |s, cx| {
+                s.request_create_playlist(Some(new_track.clone()), cx);
+            });
+        }),
+    });
+
+    let playlists = &state_entity.read(cx).custom_playlists;
+    for pl in playlists {
+        let add_entity = state_entity.clone();
+        let pl_id = pl.id.clone();
+        let add_track = track.clone();
+        items.push(ContextMenuItem {
+            label: format!("Add to \"{}\"", pl.name).into(),
+            on_click: Box::new(move |cx| {
+                add_entity.update(cx, |s, cx| {
+                    s.add_track_to_custom_playlist(&pl_id, add_track.clone(), cx);
+                });
+            }),
+        });
+    }
+}
 
 pub type CardAction = Box<dyn Fn(&mut App) + 'static>;
 pub type CardMoreAction = Box<dyn Fn(Point<Pixels>, &mut App) + 'static>;

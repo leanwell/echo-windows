@@ -1,8 +1,10 @@
+use std::collections::{HashSet, VecDeque};
+use std::f32::consts::{FRAC_1_SQRT_2, TAU};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,14 +12,116 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use reqwest::Client;
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
+use rustfft::{Fft, FftPlanner, num_complex::Complex};
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{Semaphore, mpsc::UnboundedSender};
 
 use crate::error::AudioError;
-use crate::services::ytm::parse_content_range_total;
+use crate::models::{KaraokeDspFallback, KaraokeMethod, KaraokeSettings};
+use crate::services::ytm::{ResolvedStream, parse_content_range_total};
 
 const CHUNK_SIZE: u64 = 512 * 1024;
+const MAX_CACHED_TRACKS: usize = 5;
 static STREAM_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug)]
+pub struct CachedAudioEntry {
+    pub path: PathBuf,
+    pub total_len: u64,
+    pub format_hint: Option<&'static str>,
+    pub release_year: Option<String>,
+}
+
+struct AudioCache {
+    dir: PathBuf,
+    entries: VecDeque<(String, CachedAudioEntry)>,
+    inflight: HashSet<String>,
+    pinned: Vec<String>,
+}
+
+impl AudioCache {
+    fn new(dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&dir);
+        if let Ok(read_dir) = fs::read_dir(&dir) {
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("part") {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        Self {
+            dir,
+            entries: VecDeque::new(),
+            inflight: HashSet::new(),
+            pinned: Vec::new(),
+        }
+    }
+
+    fn entry_path(&self, track_id: &str, ext: &str) -> PathBuf {
+        let sanitized: String = track_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.dir.join(format!("{sanitized}.{ext}"))
+    }
+
+    fn get(&mut self, track_id: &str) -> Option<CachedAudioEntry> {
+        let pos = self.entries.iter().position(|(id, _)| id == track_id)?;
+        let (_, entry) = self.entries.remove(pos)?;
+        if entry.path.exists() {
+            self.entries.push_back((track_id.to_string(), entry.clone()));
+            Some(entry)
+        } else {
+            None
+        }
+    }
+
+    fn contains(&self, track_id: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|(id, e)| id == track_id && e.path.exists())
+    }
+
+    fn insert(&mut self, track_id: String, entry: CachedAudioEntry) {
+        if let Some(pos) = self.entries.iter().position(|(id, _)| id == &track_id) {
+            self.entries.remove(pos);
+        }
+        self.entries.push_back((track_id, entry));
+        while self.entries.len() > MAX_CACHED_TRACKS {
+            let evict_pos = self
+                .entries
+                .iter()
+                .position(|(id, _)| !self.pinned.iter().any(|p| p == id))
+                .unwrap_or(0);
+            if let Some((_, evicted)) = self.entries.remove(evict_pos) {
+                let _ = fs::remove_file(&evicted.path);
+            }
+        }
+    }
+
+    fn set_pinned(&mut self, track_ids: Vec<String>) {
+        self.pinned = track_ids;
+    }
+
+    fn try_mark_inflight(&mut self, track_id: &str) -> bool {
+        if self.contains(track_id) || self.inflight.contains(track_id) {
+            return false;
+        }
+        self.inflight.insert(track_id.to_string());
+        true
+    }
+
+    fn clear_inflight(&mut self, track_id: &str) {
+        self.inflight.remove(track_id);
+    }
+}
 
 #[derive(Debug)]
 pub enum AudioCommand {
@@ -29,6 +133,35 @@ pub enum AudioCommand {
         format_hint: Option<&'static str>,
         duration_secs: u32,
         crossfade_in: bool,
+    },
+    PlayUrlAt {
+        track_id: String,
+        url: String,
+        user_agent: String,
+        content_length: Option<u64>,
+        format_hint: Option<&'static str>,
+        duration_secs: u32,
+        start_pos: Duration,
+        start_paused: bool,
+        bypass_dsp: bool,
+    },
+    PlayFile {
+        track_id: String,
+        path: PathBuf,
+        total_len: u64,
+        format_hint: Option<&'static str>,
+        duration_secs: u32,
+        crossfade_in: bool,
+    },
+    PlayFileAt {
+        track_id: String,
+        path: PathBuf,
+        total_len: u64,
+        format_hint: Option<&'static str>,
+        duration_secs: u32,
+        start_pos: Duration,
+        start_paused: bool,
+        bypass_dsp: bool,
     },
     SetCrossfade {
         enabled: bool,
@@ -48,7 +181,11 @@ pub enum AudioEvent {
     Buffering { track_id: String },
     Playing { track_id: String },
     Paused { track_id: String },
-    Progress { position_ms: u64, duration_ms: u64 },
+    Progress {
+        track_id: String,
+        position_ms: u64,
+        duration_ms: u64,
+    },
     CrossfadeNext { track_id: String },
     TrackEnded { track_id: String },
     Error(String),
@@ -58,6 +195,9 @@ pub enum AudioEvent {
 pub struct AudioHandle {
     tx: Sender<AudioCommand>,
     level_bits: Arc<AtomicU32>,
+    karaoke_params: Arc<KaraokeDspParams>,
+    cache: Arc<Mutex<AudioCache>>,
+    download_sem: Arc<Semaphore>,
 }
 
 impl AudioHandle {
@@ -65,11 +205,23 @@ impl AudioHandle {
         let (tx, rx) = mpsc::channel();
         let level_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let level_worker = level_bits.clone();
+        let karaoke_params = Arc::new(KaraokeDspParams::new(KaraokeSettings::default()));
+        let karaoke_worker = karaoke_params.clone();
+        let cache = Arc::new(Mutex::new(AudioCache::new(
+            std::env::temp_dir().join("echo-audio-cache"),
+        )));
+        let download_sem = Arc::new(Semaphore::new(2));
         thread::Builder::new()
             .name("echo-audio".to_string())
-            .spawn(move || run_audio_worker(rx, runtime, event_tx, level_worker))
+            .spawn(move || run_audio_worker(rx, runtime, event_tx, level_worker, karaoke_worker))
             .ok();
-        Self { tx, level_bits }
+        Self {
+            tx,
+            level_bits,
+            karaoke_params,
+            cache,
+            download_sem,
+        }
     }
 
     pub fn send(&self, cmd: AudioCommand) {
@@ -78,6 +230,685 @@ impl AudioHandle {
 
     pub fn level(&self) -> f32 {
         f32::from_bits(self.level_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn set_karaoke(&self, settings: KaraokeSettings) {
+        self.karaoke_params.update(settings);
+    }
+
+    pub fn set_karaoke_dsp_bypass(&self, bypass: bool) {
+        self.karaoke_params.set_dsp_bypass(bypass);
+    }
+
+    pub fn get_cached(&self, track_id: &str) -> Option<CachedAudioEntry> {
+        self.cache.lock().get(track_id)
+    }
+
+    pub async fn ensure_cached_file(
+        &self,
+        runtime: Arc<Runtime>,
+        track_id: String,
+        resolved: ResolvedStream,
+    ) -> Result<CachedAudioEntry, AudioError> {
+        if let Some(entry) = self.cache.lock().get(&track_id) {
+            return Ok(entry);
+        }
+        let cache = self.cache.clone();
+        let sem = self.download_sem.clone();
+        runtime
+            .spawn(async move {
+                if let Some(entry) = cache.lock().get(&track_id) {
+                    return Ok(entry);
+                }
+                let _permit = sem
+                    .acquire()
+                    .await
+                    .map_err(|e| AudioError::Stream(e.to_string()))?;
+                if let Some(entry) = cache.lock().get(&track_id) {
+                    return Ok(entry);
+                }
+                download_stream_to_cache(&cache, &track_id, &resolved).await
+            })
+            .await
+            .map_err(|e| AudioError::Stream(e.to_string()))?
+    }
+
+    pub fn set_pinned(&self, track_ids: Vec<String>) {
+        self.cache.lock().set_pinned(track_ids);
+    }
+
+    pub fn try_mark_prefetch_inflight(&self, track_id: &str) -> bool {
+        self.cache.lock().try_mark_inflight(track_id)
+    }
+
+    pub fn clear_prefetch_inflight(&self, track_id: &str) {
+        self.cache.lock().clear_inflight(track_id);
+    }
+
+    pub fn download_and_cache(
+        &self,
+        runtime: Arc<Runtime>,
+        track_id: String,
+        resolved: ResolvedStream,
+    ) {
+        let cache = self.cache.clone();
+        let sem = self.download_sem.clone();
+        runtime.spawn(async move {
+            struct InflightGuard {
+                cache: Arc<Mutex<AudioCache>>,
+                track_id: String,
+            }
+            impl Drop for InflightGuard {
+                fn drop(&mut self) {
+                    self.cache.lock().clear_inflight(&self.track_id);
+                }
+            }
+            let _guard = InflightGuard {
+                cache: cache.clone(),
+                track_id: track_id.clone(),
+            };
+
+            let Ok(_permit) = sem.acquire().await else {
+                return;
+            };
+            if cache.lock().contains(&track_id) {
+                return;
+            }
+            let _ = download_stream_to_cache(&cache, &track_id, &resolved).await;
+        });
+    }
+}
+
+async fn download_stream_to_cache(
+    cache: &Arc<Mutex<AudioCache>>,
+    track_id: &str,
+    resolved: &ResolvedStream,
+) -> Result<CachedAudioEntry, AudioError> {
+    if let Some(existing) = cache.lock().get(track_id) {
+        return Ok(existing);
+    }
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| AudioError::Stream(e.to_string()))?;
+
+    let total_len = match resolved.content_length {
+        Some(len) if len > 0 => len,
+        _ => probe_content_length(&client, &resolved.url, &resolved.user_agent).await?,
+    };
+    if total_len == 0 {
+        return Err(AudioError::Stream("empty audio stream".to_string()));
+    }
+
+    let (part_path, final_path) = {
+        let c = cache.lock();
+        (c.entry_path(track_id, "part"), c.entry_path(track_id, "audio"))
+    };
+
+    let chunk_count = total_len.div_ceil(CHUNK_SIZE);
+    let mut file = tokio::fs::File::create(&part_path)
+        .await
+        .map_err(|e| AudioError::Stream(e.to_string()))?;
+
+    for chunk_idx in 0..chunk_count {
+        let start = chunk_idx * CHUNK_SIZE;
+        let end = (start + CHUNK_SIZE - 1).min(total_len - 1);
+        match fetch_range_with_retry(&client, &resolved.url, &resolved.user_agent, start, end).await {
+            Ok(bytes) => {
+                if let Err(err) = tokio::io::AsyncWriteExt::write_all(&mut file, &bytes).await {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(AudioError::Stream(err.to_string()));
+                }
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(err);
+            }
+        }
+    }
+
+    if let Err(err) = tokio::io::AsyncWriteExt::flush(&mut file).await {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(AudioError::Stream(err.to_string()));
+    }
+    drop(file);
+
+    if final_path.exists() {
+        let _ = tokio::fs::remove_file(&final_path).await;
+    }
+    if let Err(err) = tokio::fs::rename(&part_path, &final_path).await {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(AudioError::Stream(err.to_string()));
+    }
+
+    let entry = CachedAudioEntry {
+        path: final_path,
+        total_len,
+        format_hint: resolved.format_hint,
+        release_year: resolved.release_year.clone(),
+    };
+    cache.lock().insert(track_id.to_string(), entry.clone());
+    Ok(entry)
+}
+
+pub struct KaraokeDspParams {
+    enabled: AtomicBool,
+    dsp_bypass: AtomicBool,
+    method: AtomicU8,
+    fallback_dsp: AtomicU8,
+    vocal_reduction: AtomicU32,
+    low_cut_hz: AtomicU32,
+    high_cut_hz: AtomicU32,
+    side_boost: AtomicU32,
+    spectral_aggressiveness: AtomicU32,
+    spectral_pan_tolerance: AtomicU32,
+    ytm_max_duration_diff_secs: AtomicU32,
+    ai_preview_dsp: AtomicBool,
+}
+
+impl KaraokeDspParams {
+    pub fn new(settings: KaraokeSettings) -> Self {
+        let s = settings.clamped();
+        Self {
+            enabled: AtomicBool::new(s.enabled),
+            dsp_bypass: AtomicBool::new(false),
+            method: AtomicU8::new(s.method.to_u8()),
+            fallback_dsp: AtomicU8::new(s.fallback_dsp.to_u8()),
+            vocal_reduction: AtomicU32::new(s.vocal_reduction.to_bits()),
+            low_cut_hz: AtomicU32::new(s.low_cut_hz.to_bits()),
+            high_cut_hz: AtomicU32::new(s.high_cut_hz.to_bits()),
+            side_boost: AtomicU32::new(s.side_boost.to_bits()),
+            spectral_aggressiveness: AtomicU32::new(s.spectral_aggressiveness.to_bits()),
+            spectral_pan_tolerance: AtomicU32::new(s.spectral_pan_tolerance.to_bits()),
+            ytm_max_duration_diff_secs: AtomicU32::new(s.ytm_max_duration_diff_secs),
+            ai_preview_dsp: AtomicBool::new(s.ai_preview_dsp),
+        }
+    }
+
+    pub fn update(&self, settings: KaraokeSettings) {
+        let s = settings.clamped();
+        self.enabled.store(s.enabled, Ordering::Relaxed);
+        self.method.store(s.method.to_u8(), Ordering::Relaxed);
+        self.fallback_dsp
+            .store(s.fallback_dsp.to_u8(), Ordering::Relaxed);
+        self.vocal_reduction
+            .store(s.vocal_reduction.to_bits(), Ordering::Relaxed);
+        self.low_cut_hz
+            .store(s.low_cut_hz.to_bits(), Ordering::Relaxed);
+        self.high_cut_hz
+            .store(s.high_cut_hz.to_bits(), Ordering::Relaxed);
+        self.side_boost
+            .store(s.side_boost.to_bits(), Ordering::Relaxed);
+        self.spectral_aggressiveness
+            .store(s.spectral_aggressiveness.to_bits(), Ordering::Relaxed);
+        self.spectral_pan_tolerance
+            .store(s.spectral_pan_tolerance.to_bits(), Ordering::Relaxed);
+        self.ytm_max_duration_diff_secs
+            .store(s.ytm_max_duration_diff_secs, Ordering::Relaxed);
+        self.ai_preview_dsp
+            .store(s.ai_preview_dsp, Ordering::Relaxed);
+    }
+
+    pub fn set_dsp_bypass(&self, bypass: bool) {
+        self.dsp_bypass.store(bypass, Ordering::Relaxed);
+    }
+
+    pub fn load(&self) -> KaraokeSettings {
+        KaraokeSettings {
+            enabled: self.enabled.load(Ordering::Relaxed),
+            method: KaraokeMethod::from_u8(self.method.load(Ordering::Relaxed)),
+            fallback_dsp: KaraokeDspFallback::from_u8(self.fallback_dsp.load(Ordering::Relaxed)),
+            vocal_reduction: f32::from_bits(self.vocal_reduction.load(Ordering::Relaxed)),
+            low_cut_hz: f32::from_bits(self.low_cut_hz.load(Ordering::Relaxed)),
+            high_cut_hz: f32::from_bits(self.high_cut_hz.load(Ordering::Relaxed)),
+            side_boost: f32::from_bits(self.side_boost.load(Ordering::Relaxed)),
+            spectral_aggressiveness: f32::from_bits(
+                self.spectral_aggressiveness.load(Ordering::Relaxed),
+            ),
+            spectral_pan_tolerance: f32::from_bits(
+                self.spectral_pan_tolerance.load(Ordering::Relaxed),
+            ),
+            ytm_max_duration_diff_secs: self.ytm_max_duration_diff_secs.load(Ordering::Relaxed),
+            ai_preview_dsp: self.ai_preview_dsp.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn effective_dsp_method(&self, cfg: &KaraokeSettings) -> Option<KaraokeMethod> {
+        if !cfg.enabled || self.dsp_bypass.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(match cfg.method {
+            KaraokeMethod::HardPhaseCancel => KaraokeMethod::HardPhaseCancel,
+            KaraokeMethod::SpectralCenter => KaraokeMethod::SpectralCenter,
+            KaraokeMethod::YtmInstrumental | KaraokeMethod::AiStemSeparation => {
+                cfg.fallback_dsp.to_method()
+            }
+        })
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl Biquad {
+    fn lowpass(cutoff_hz: f32, sample_rate: f32) -> Self {
+        let mut s = Self::default();
+        s.set_lowpass(cutoff_hz, sample_rate);
+        s
+    }
+
+    fn highpass(cutoff_hz: f32, sample_rate: f32) -> Self {
+        let mut s = Self::default();
+        s.set_highpass(cutoff_hz, sample_rate);
+        s
+    }
+
+    fn set_lowpass(&mut self, cutoff_hz: f32, sample_rate: f32) {
+        let sr = sample_rate.max(8000.0);
+        let fc = cutoff_hz.clamp(20.0, sr * 0.45);
+        let w0 = TAU * fc / sr;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * FRAC_1_SQRT_2);
+        let a0 = 1.0 + alpha;
+        self.b0 = ((1.0 - cos_w0) * 0.5) / a0;
+        self.b1 = (1.0 - cos_w0) / a0;
+        self.b2 = self.b0;
+        self.a1 = (-2.0 * cos_w0) / a0;
+        self.a2 = (1.0 - alpha) / a0;
+    }
+
+    fn set_highpass(&mut self, cutoff_hz: f32, sample_rate: f32) {
+        let sr = sample_rate.max(8000.0);
+        let fc = cutoff_hz.clamp(20.0, sr * 0.45);
+        let w0 = TAU * fc / sr;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * FRAC_1_SQRT_2);
+        let a0 = 1.0 + alpha;
+        self.b0 = ((1.0 + cos_w0) * 0.5) / a0;
+        self.b1 = -(1.0 + cos_w0) / a0;
+        self.b2 = self.b0;
+        self.a1 = (-2.0 * cos_w0) / a0;
+        self.a2 = (1.0 - alpha) / a0;
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+}
+
+/// 4th-order Linkwitz-Riley (24 dB/oct) crossover filter formed by two cascaded 2nd-order Butterworth stages.
+#[derive(Clone, Copy, Default)]
+struct Lr4Filter {
+    s1: Biquad,
+    s2: Biquad,
+    is_highpass: bool,
+}
+
+impl Lr4Filter {
+    fn lowpass(cutoff_hz: f32, sample_rate: f32) -> Self {
+        Self {
+            s1: Biquad::lowpass(cutoff_hz, sample_rate),
+            s2: Biquad::lowpass(cutoff_hz, sample_rate),
+            is_highpass: false,
+        }
+    }
+
+    fn highpass(cutoff_hz: f32, sample_rate: f32) -> Self {
+        Self {
+            s1: Biquad::highpass(cutoff_hz, sample_rate),
+            s2: Biquad::highpass(cutoff_hz, sample_rate),
+            is_highpass: true,
+        }
+    }
+
+    fn set_cutoff(&mut self, cutoff_hz: f32, sample_rate: f32) {
+        if self.is_highpass {
+            self.s1.set_highpass(cutoff_hz, sample_rate);
+            self.s2.set_highpass(cutoff_hz, sample_rate);
+        } else {
+            self.s1.set_lowpass(cutoff_hz, sample_rate);
+            self.s2.set_lowpass(cutoff_hz, sample_rate);
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        self.s2.process(self.s1.process(x))
+    }
+
+    fn reset(&mut self) {
+        self.s1.reset();
+        self.s2.reset();
+    }
+}
+
+const SPECTRAL_FFT_SIZE: usize = 2048;
+const SPECTRAL_HOP_SIZE: usize = 512;
+
+struct SpectralCenterProcessor {
+    fft: Arc<dyn Fft<f32>>,
+    ifft: Arc<dyn Fft<f32>>,
+    window: Vec<f32>,
+    in_l: [f32; SPECTRAL_FFT_SIZE],
+    in_r: [f32; SPECTRAL_FFT_SIZE],
+    hop_fill: usize,
+    ola_l: [f32; SPECTRAL_FFT_SIZE],
+    ola_r: [f32; SPECTRAL_FFT_SIZE],
+    buf_l: Vec<Complex<f32>>,
+    buf_r: Vec<Complex<f32>>,
+    ready: VecDeque<(f32, f32)>,
+}
+
+impl SpectralCenterProcessor {
+    fn new() -> Self {
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(SPECTRAL_FFT_SIZE);
+        let ifft = planner.plan_fft_inverse(SPECTRAL_FFT_SIZE);
+        let window: Vec<f32> = (0..SPECTRAL_FFT_SIZE)
+            .map(|i| 0.5 * (1.0 - (TAU * i as f32 / SPECTRAL_FFT_SIZE as f32).cos()))
+            .collect();
+        Self {
+            fft,
+            ifft,
+            window,
+            in_l: [0.0; SPECTRAL_FFT_SIZE],
+            in_r: [0.0; SPECTRAL_FFT_SIZE],
+            hop_fill: 0,
+            ola_l: [0.0; SPECTRAL_FFT_SIZE],
+            ola_r: [0.0; SPECTRAL_FFT_SIZE],
+            buf_l: vec![Complex::new(0.0, 0.0); SPECTRAL_FFT_SIZE],
+            buf_r: vec![Complex::new(0.0, 0.0); SPECTRAL_FFT_SIZE],
+            ready: VecDeque::with_capacity(SPECTRAL_HOP_SIZE * 2),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.in_l.fill(0.0);
+        self.in_r.fill(0.0);
+        self.hop_fill = 0;
+        self.ola_l.fill(0.0);
+        self.ola_r.fill(0.0);
+        self.ready.clear();
+    }
+
+    fn process_frame(
+        &mut self,
+        l: f32,
+        r: f32,
+        sr: f32,
+        cfg: &KaraokeSettings,
+    ) -> (f32, f32) {
+        let insert_idx = (SPECTRAL_FFT_SIZE - SPECTRAL_HOP_SIZE) + self.hop_fill;
+        self.in_l[insert_idx] = l;
+        self.in_r[insert_idx] = r;
+        self.hop_fill += 1;
+
+        if self.hop_fill >= SPECTRAL_HOP_SIZE {
+            self.hop_fill = 0;
+            self.process_hop(sr, cfg);
+            self.in_l.copy_within(SPECTRAL_HOP_SIZE.., 0);
+            self.in_r.copy_within(SPECTRAL_HOP_SIZE.., 0);
+            self.in_l[(SPECTRAL_FFT_SIZE - SPECTRAL_HOP_SIZE)..].fill(0.0);
+            self.in_r[(SPECTRAL_FFT_SIZE - SPECTRAL_HOP_SIZE)..].fill(0.0);
+        }
+
+        self.ready.pop_front().unwrap_or((0.0, 0.0))
+    }
+
+    fn process_hop(&mut self, sr: f32, cfg: &KaraokeSettings) {
+        for i in 0..SPECTRAL_FFT_SIZE {
+            let w = self.window[i];
+            self.buf_l[i] = Complex::new(self.in_l[i] * w, 0.0);
+            self.buf_r[i] = Complex::new(self.in_r[i] * w, 0.0);
+        }
+        self.fft.process(&mut self.buf_l);
+        self.fft.process(&mut self.buf_r);
+
+        let nyquist = SPECTRAL_FFT_SIZE / 2;
+        let hz_per_bin = sr / SPECTRAL_FFT_SIZE as f32;
+        let tol = cfg.spectral_pan_tolerance.clamp(0.0, 0.5);
+        let aggr_inv = 1.0 / cfg.spectral_aggressiveness.clamp(0.5, 4.0);
+        let red = cfg.vocal_reduction.clamp(0.0, 1.0);
+
+        for k in 0..=nyquist {
+            let freq = k as f32 * hz_per_bin;
+            let lk = self.buf_l[k];
+            let rk = self.buf_r[k];
+
+            let (out_lk, out_rk) = if freq < cfg.low_cut_hz {
+                (lk, rk)
+            } else if freq <= cfg.high_cut_hz {
+                let mag_l = lk.norm();
+                let mag_r = rk.norm();
+                let denom = mag_l * mag_r + 1e-12;
+                let cos_phi = ((lk.re * rk.re + lk.im * rk.im) / denom).clamp(0.0, 1.0);
+                let pan_center = 1.0 - (mag_l - mag_r).abs() / (mag_l + mag_r + 1e-12);
+                let pan_floor = (1.0 - tol - 0.15).max(0.0);
+                let pan_weight = ((pan_center - pan_floor) / (1.0 - pan_floor + 1e-6)).clamp(0.0, 1.0);
+                let vocal_prob = (cos_phi * pan_weight).powf(aggr_inv).clamp(0.0, 1.0);
+
+                let mid_k = (lk + rk) * 0.5;
+                let side_k = (lk - rk) * 0.5;
+                let out_mid = mid_k * (1.0 - red * vocal_prob);
+                let reverb_damp = 1.0 - 0.35 * red * vocal_prob * vocal_prob * vocal_prob;
+                let out_side = side_k * (cfg.side_boost * reverb_damp);
+                (out_mid + out_side, out_mid - out_side)
+            } else {
+                let mid_k = (lk + rk) * 0.5;
+                let side_k = (lk - rk) * 0.5;
+                let out_mid = mid_k * (1.0 - red * 0.75);
+                let out_side = side_k * cfg.side_boost;
+                (out_mid + out_side, out_mid - out_side)
+            };
+
+            self.buf_l[k] = out_lk;
+            self.buf_r[k] = out_rk;
+            if k > 0 && k < nyquist {
+                self.buf_l[SPECTRAL_FFT_SIZE - k] = out_lk.conj();
+                self.buf_r[SPECTRAL_FFT_SIZE - k] = out_rk.conj();
+            }
+        }
+
+        self.ifft.process(&mut self.buf_l);
+        self.ifft.process(&mut self.buf_r);
+
+        // COLA factor for 75% overlap with analysis+synthesis Hann window = 1.5.
+        let norm = 1.0 / (1.5 * SPECTRAL_FFT_SIZE as f32);
+        for i in 0..SPECTRAL_FFT_SIZE {
+            let w = self.window[i] * norm;
+            self.ola_l[i] += self.buf_l[i].re * w;
+            self.ola_r[i] += self.buf_r[i].re * w;
+        }
+
+        for i in 0..SPECTRAL_HOP_SIZE {
+            self.ready.push_back((
+                self.ola_l[i].clamp(-1.0, 1.0),
+                self.ola_r[i].clamp(-1.0, 1.0),
+            ));
+        }
+
+        self.ola_l.copy_within(SPECTRAL_HOP_SIZE.., 0);
+        self.ola_r.copy_within(SPECTRAL_HOP_SIZE.., 0);
+        self.ola_l[(SPECTRAL_FFT_SIZE - SPECTRAL_HOP_SIZE)..].fill(0.0);
+        self.ola_r[(SPECTRAL_FFT_SIZE - SPECTRAL_HOP_SIZE)..].fill(0.0);
+    }
+}
+
+struct KaraokeSource<S> {
+    inner: S,
+    params: Arc<KaraokeDspParams>,
+    lr_low_lp: Lr4Filter,
+    lr_low_hp: Lr4Filter,
+    lr_high_lp: Lr4Filter,
+    lr_high_hp: Lr4Filter,
+    cached_sr: f32,
+    cached_low_hz: f32,
+    cached_high_hz: f32,
+    ema_l: f32,
+    ema_r: f32,
+    spectral: SpectralCenterProcessor,
+    last_method: Option<KaraokeMethod>,
+    pending_right: Option<f32>,
+}
+
+impl<S: Source<Item = f32>> KaraokeSource<S> {
+    fn new(inner: S, params: Arc<KaraokeDspParams>) -> Self {
+        let sr = (inner.sample_rate().get() as f32).max(8000.0);
+        let cfg = params.load();
+        Self {
+            inner,
+            params,
+            lr_low_lp: Lr4Filter::lowpass(cfg.low_cut_hz, sr),
+            lr_low_hp: Lr4Filter::highpass(cfg.low_cut_hz, sr),
+            lr_high_lp: Lr4Filter::lowpass(cfg.high_cut_hz, sr),
+            lr_high_hp: Lr4Filter::highpass(cfg.high_cut_hz, sr),
+            cached_sr: sr,
+            cached_low_hz: cfg.low_cut_hz,
+            cached_high_hz: cfg.high_cut_hz,
+            ema_l: 0.0,
+            ema_r: 0.0,
+            spectral: SpectralCenterProcessor::new(),
+            last_method: None,
+            pending_right: None,
+        }
+    }
+
+    fn reset_dsp_state(&mut self) {
+        self.lr_low_lp.reset();
+        self.lr_low_hp.reset();
+        self.lr_high_lp.reset();
+        self.lr_high_hp.reset();
+        self.ema_l = 0.0;
+        self.ema_r = 0.0;
+        self.spectral.reset();
+    }
+}
+
+impl<S: Source<Item = f32>> Iterator for KaraokeSource<S> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if let Some(r) = self.pending_right.take() {
+            return Some(r);
+        }
+        if self.inner.channels().get() != 2 {
+            return self.inner.next();
+        }
+        // Always consume stereo frames in (L, R) pairs to preserve parity across live toggles.
+        let l = self.inner.next()?;
+        let r = match self.inner.next() {
+            Some(v) => v,
+            None => return Some(l),
+        };
+
+        let cfg = self.params.load();
+        let active_method = self.params.effective_dsp_method(&cfg);
+        if active_method != self.last_method {
+            self.reset_dsp_state();
+            self.last_method = active_method;
+        }
+
+        let Some(method) = active_method else {
+            self.pending_right = Some(r);
+            return Some(l);
+        };
+
+        let sr = (self.inner.sample_rate().get() as f32).max(8000.0);
+        let (out_l, out_r) = match method {
+            KaraokeMethod::HardPhaseCancel => {
+                if (sr - self.cached_sr).abs() > 1.0
+                    || (cfg.low_cut_hz - self.cached_low_hz).abs() > 0.5
+                    || (cfg.high_cut_hz - self.cached_high_hz).abs() > 0.5
+                {
+                    self.lr_low_lp.set_cutoff(cfg.low_cut_hz, sr);
+                    self.lr_low_hp.set_cutoff(cfg.low_cut_hz, sr);
+                    self.lr_high_lp.set_cutoff(cfg.high_cut_hz, sr);
+                    self.lr_high_hp.set_cutoff(cfg.high_cut_hz, sr);
+                    self.cached_sr = sr;
+                    self.cached_low_hz = cfg.low_cut_hz;
+                    self.cached_high_hz = cfg.high_cut_hz;
+                }
+
+                let ema_alpha = 1.0 / (sr * 0.25);
+                self.ema_l += ema_alpha * (l.abs() - self.ema_l);
+                self.ema_r += ema_alpha * (r.abs() - self.ema_r);
+                let (g_l, g_r) = if self.ema_l > 1e-4 && self.ema_r > 1e-4 {
+                    let ratio = (self.ema_l / self.ema_r).clamp(0.75, 1.33);
+                    let root = ratio.sqrt();
+                    (1.0 / root, root)
+                } else {
+                    (1.0, 1.0)
+                };
+
+                let lb = l * g_l;
+                let rb = r * g_r;
+                let mid = 0.5 * (lb + rb);
+                let side = 0.5 * (lb - rb);
+
+                let mid_bass = self.lr_low_lp.process(mid);
+                let above_bass = self.lr_low_hp.process(mid);
+                let mid_vocal = self.lr_high_lp.process(above_bass);
+                let mid_high = self.lr_high_hp.process(above_bass);
+
+                let new_mid = mid_bass
+                    + mid_vocal * (1.0 - cfg.vocal_reduction)
+                    + mid_high * (1.0 - cfg.vocal_reduction * 0.90);
+
+                let side_scaled = side * cfg.side_boost;
+                (
+                    (new_mid + side_scaled).clamp(-1.0, 1.0),
+                    (new_mid - side_scaled).clamp(-1.0, 1.0),
+                )
+            }
+            KaraokeMethod::SpectralCenter => self.spectral.process_frame(l, r, sr, &cfg),
+            KaraokeMethod::YtmInstrumental | KaraokeMethod::AiStemSeparation => (l, r),
+        };
+
+        self.pending_right = Some(out_r);
+        Some(out_l)
+    }
+}
+
+impl<S: Source<Item = f32>> Source for KaraokeSource<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.reset_dsp_state();
+        self.pending_right = None;
+        self.inner.try_seek(pos)
     }
 }
 
@@ -176,6 +1007,7 @@ fn run_audio_worker(
     runtime: Arc<Runtime>,
     event_tx: UnboundedSender<AudioEvent>,
     level_bits: Arc<AtomicU32>,
+    karaoke_params: Arc<KaraokeDspParams>,
 ) {
     let mut device_sink: Option<MixerDeviceSink> = None;
     let mut player: Option<Player> = None;
@@ -281,6 +1113,7 @@ fn run_audio_worker(
                                 state.crossfade_triggered = false;
                             }
                             let _ = event_tx.send(AudioEvent::Progress {
+                                track_id: state.track_id.clone(),
                                 position_ms: pos_ms,
                                 duration_ms: state.duration_ms,
                             });
@@ -307,115 +1140,138 @@ fn run_audio_worker(
                     duration_secs,
                     crossfade_in,
                 } => {
-                    let should_crossfade = crossfade_enabled
-                        && player.is_some()
-                        && active.as_ref().is_some_and(|a| !a.is_paused);
-
-                    if !should_crossfade {
-                        if let Some(p) = player.take() {
-                            p.stop();
-                        }
-                        if let Some(fo) = fading_out.take() {
-                            fo.player.stop();
-                        }
-                        fade_in = None;
-                        active = None;
-                        level_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-                        let _ = event_tx.send(AudioEvent::Buffering {
-                            track_id: track_id.clone(),
-                        });
-                    }
-
-                    tracing::info!("opening audio stream for {track_id} (crossfade={should_crossfade})");
-
-                    if device_sink.is_none() {
-                        match DeviceSinkBuilder::open_default_sink() {
-                            Ok(mut sink) => {
-                                sink.log_on_drop(false);
-                                device_sink = Some(sink);
-                            }
-                            Err(err) => {
-                                let msg = AudioError::Device(err.to_string()).to_string();
-                                tracing::error!("{msg}");
-                                let _ = event_tx.send(AudioEvent::Error(msg));
-                                continue;
-                            }
-                        }
-                    }
-
-                    let Some(sink) = device_sink.as_ref() else {
-                        continue;
-                    };
-
-                    match open_chunked_decoder(
+                    tracing::info!("opening audio stream for {track_id}");
+                    let open_res = open_chunked_decoder(
                         runtime.clone(),
                         url,
                         user_agent,
                         content_length,
                         format_hint,
-                    ) {
-                        Ok(source) => {
-                            let duration_ms = source
-                                .total_duration()
-                                .map(|d| d.as_millis() as u64)
-                                .unwrap_or_else(|| u64::from(duration_secs) * 1000);
-
-                            let fade_dur = if crossfade_in {
-                                crossfade_duration(crossfade_intensity)
-                            } else {
-                                Duration::from_millis(650)
-                            };
-
-                            if should_crossfade {
-                                if let Some(prev_fo) = fading_out.take() {
-                                    prev_fo.player.stop();
-                                }
-                                if let Some(old_p) = player.take() {
-                                    fading_out = Some(FadeOutPlayer {
-                                        player: old_p,
-                                        started_at: Instant::now(),
-                                        duration: fade_dur,
-                                        start_volume: volume,
-                                    });
-                                }
-                            }
-
-                            let new_player = Player::connect_new(sink.mixer());
-                            if should_crossfade {
-                                new_player.set_volume(0.0);
-                                fade_in = Some(FadeInState {
-                                    started_at: Instant::now(),
-                                    duration: fade_dur,
-                                });
-                            } else {
-                                new_player.set_volume(volume);
-                                fade_in = None;
-                            }
-                            new_player.append(AudioLevelSource::new(source, level_bits.clone()));
-                            new_player.play();
-                            player = Some(new_player);
-                            active = Some(ActivePlayback {
-                                track_id: track_id.clone(),
-                                duration_ms,
-                                is_paused: false,
-                                crossfade_triggered: false,
-                            });
-                            let _ = event_tx.send(AudioEvent::Playing { track_id });
-                        }
-                        Err(err) => {
-                            if let Some(p) = player.take() {
-                                p.stop();
-                            }
-                            if let Some(fo) = fading_out.take() {
-                                fo.player.stop();
-                            }
-                            fade_in = None;
-                            active = None;
-                            let msg = err.to_string();
-                            tracing::error!("{msg}");
-                            let _ = event_tx.send(AudioEvent::Error(msg));
-                        }
-                    }
+                    );
+                    start_playback_from_result(
+                        open_res,
+                        track_id,
+                        duration_secs,
+                        crossfade_in,
+                        None,
+                        false,
+                        Some(false),
+                        crossfade_enabled,
+                        crossfade_intensity,
+                        volume,
+                        &mut device_sink,
+                        &mut player,
+                        &mut fading_out,
+                        &mut fade_in,
+                        &mut active,
+                        &level_bits,
+                        &karaoke_params,
+                        &event_tx,
+                    );
+                }
+                AudioCommand::PlayUrlAt {
+                    track_id,
+                    url,
+                    user_agent,
+                    content_length,
+                    format_hint,
+                    duration_secs,
+                    start_pos,
+                    start_paused,
+                    bypass_dsp,
+                } => {
+                    tracing::info!("swapping audio stream for {track_id} at {:?}", start_pos);
+                    let open_res = open_chunked_decoder(
+                        runtime.clone(),
+                        url,
+                        user_agent,
+                        content_length,
+                        format_hint,
+                    );
+                    start_playback_from_result(
+                        open_res,
+                        track_id,
+                        duration_secs,
+                        false,
+                        Some(start_pos),
+                        start_paused,
+                        Some(bypass_dsp),
+                        crossfade_enabled,
+                        crossfade_intensity,
+                        volume,
+                        &mut device_sink,
+                        &mut player,
+                        &mut fading_out,
+                        &mut fade_in,
+                        &mut active,
+                        &level_bits,
+                        &karaoke_params,
+                        &event_tx,
+                    );
+                }
+                AudioCommand::PlayFile {
+                    track_id,
+                    path,
+                    total_len,
+                    format_hint,
+                    duration_secs,
+                    crossfade_in,
+                } => {
+                    tracing::info!("opening cached audio file for {track_id}");
+                    let open_res = open_file_decoder(path, total_len, format_hint);
+                    start_playback_from_result(
+                        open_res,
+                        track_id,
+                        duration_secs,
+                        crossfade_in,
+                        None,
+                        false,
+                        Some(false),
+                        crossfade_enabled,
+                        crossfade_intensity,
+                        volume,
+                        &mut device_sink,
+                        &mut player,
+                        &mut fading_out,
+                        &mut fade_in,
+                        &mut active,
+                        &level_bits,
+                        &karaoke_params,
+                        &event_tx,
+                    );
+                }
+                AudioCommand::PlayFileAt {
+                    track_id,
+                    path,
+                    total_len,
+                    format_hint,
+                    duration_secs,
+                    start_pos,
+                    start_paused,
+                    bypass_dsp,
+                } => {
+                    tracing::info!("swapping audio file for {track_id} at {:?}", start_pos);
+                    let open_res = open_file_decoder(path, total_len, format_hint);
+                    start_playback_from_result(
+                        open_res,
+                        track_id,
+                        duration_secs,
+                        false,
+                        Some(start_pos),
+                        start_paused,
+                        Some(bypass_dsp),
+                        crossfade_enabled,
+                        crossfade_intensity,
+                        volume,
+                        &mut device_sink,
+                        &mut player,
+                        &mut fading_out,
+                        &mut fade_in,
+                        &mut active,
+                        &level_bits,
+                        &karaoke_params,
+                        &event_tx,
+                    );
                 }
             }
         }
@@ -464,6 +1320,7 @@ fn run_audio_worker(
                     });
                 }
                 let _ = event_tx.send(AudioEvent::Progress {
+                    track_id: state.track_id.clone(),
                     position_ms: pos_ms,
                     duration_ms: state.duration_ms,
                 });
@@ -735,6 +1592,186 @@ async fn fetch_range_with_retry(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn start_playback_from_result<R: Read + Seek + Send + Sync + 'static>(
+    open_res: Result<Decoder<BufReader<R>>, AudioError>,
+    track_id: String,
+    duration_secs: u32,
+    crossfade_in: bool,
+    start_pos: Option<Duration>,
+    start_paused: bool,
+    bypass_dsp: Option<bool>,
+    crossfade_enabled: bool,
+    crossfade_intensity: f32,
+    volume: f32,
+    device_sink: &mut Option<MixerDeviceSink>,
+    player: &mut Option<Player>,
+    fading_out: &mut Option<FadeOutPlayer>,
+    fade_in: &mut Option<FadeInState>,
+    active: &mut Option<ActivePlayback>,
+    level_bits: &Arc<AtomicU32>,
+    karaoke_params: &Arc<KaraokeDspParams>,
+    event_tx: &UnboundedSender<AudioEvent>,
+) {
+    let should_crossfade = crossfade_enabled
+        && crossfade_in
+        && start_pos.is_none()
+        && player.is_some()
+        && active.as_ref().is_some_and(|a| !a.is_paused);
+
+    if !should_crossfade {
+        if let Some(p) = player.take() {
+            p.stop();
+        }
+        if let Some(fo) = fading_out.take() {
+            fo.player.stop();
+        }
+        *fade_in = None;
+        *active = None;
+        level_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+        let _ = event_tx.send(AudioEvent::Buffering {
+            track_id: track_id.clone(),
+        });
+    }
+
+    if device_sink.is_none() {
+        match DeviceSinkBuilder::open_default_sink() {
+            Ok(mut sink) => {
+                sink.log_on_drop(false);
+                *device_sink = Some(sink);
+            }
+            Err(err) => {
+                let msg = AudioError::Device(err.to_string()).to_string();
+                tracing::error!("{msg}");
+                let _ = event_tx.send(AudioEvent::Error(msg));
+                return;
+            }
+        }
+    }
+
+    let Some(sink) = device_sink.as_ref() else {
+        return;
+    };
+
+    match open_res {
+        Ok(source) => {
+            if let Some(bypass) = bypass_dsp {
+                karaoke_params.set_dsp_bypass(bypass);
+            }
+
+            let duration_ms = source
+                .total_duration()
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or_else(|| u64::from(duration_secs) * 1000);
+
+            let fade_dur = if crossfade_in {
+                crossfade_duration(crossfade_intensity)
+            } else {
+                Duration::from_millis(650)
+            };
+
+            if should_crossfade {
+                if let Some(prev_fo) = fading_out.take() {
+                    prev_fo.player.stop();
+                }
+                if let Some(old_p) = player.take() {
+                    *fading_out = Some(FadeOutPlayer {
+                        player: old_p,
+                        started_at: Instant::now(),
+                        duration: fade_dur,
+                        start_volume: volume,
+                    });
+                }
+            }
+
+            let new_player = Player::connect_new(sink.mixer());
+            if start_paused {
+                new_player.pause();
+            }
+            if should_crossfade {
+                new_player.set_volume(0.0);
+                *fade_in = Some(FadeInState {
+                    started_at: Instant::now(),
+                    duration: fade_dur,
+                });
+            } else {
+                new_player.set_volume(volume);
+                *fade_in = None;
+            }
+            new_player.append(AudioLevelSource::new(
+                KaraokeSource::new(source, karaoke_params.clone()),
+                level_bits.clone(),
+            ));
+            if let Some(pos) = start_pos
+                && pos > Duration::ZERO
+                && let Err(err) = new_player.try_seek(pos)
+            {
+                tracing::warn!("seek to {:?} on stream swap failed: {err}", pos);
+            }
+            if start_paused {
+                new_player.pause();
+            } else {
+                new_player.play();
+            }
+            let pos_ms = start_pos.map(|d| d.as_millis() as u64).unwrap_or(0);
+            *player = Some(new_player);
+            *active = Some(ActivePlayback {
+                track_id: track_id.clone(),
+                duration_ms,
+                is_paused: start_paused,
+                crossfade_triggered: false,
+            });
+            if start_paused {
+                let _ = event_tx.send(AudioEvent::Paused {
+                    track_id: track_id.clone(),
+                });
+            } else {
+                let _ = event_tx.send(AudioEvent::Playing {
+                    track_id: track_id.clone(),
+                });
+            }
+            if pos_ms > 0 {
+                let _ = event_tx.send(AudioEvent::Progress {
+                    track_id,
+                    position_ms: pos_ms,
+                    duration_ms,
+                });
+            }
+        }
+        Err(err) => {
+            if let Some(p) = player.take() {
+                p.stop();
+            }
+            if let Some(fo) = fading_out.take() {
+                fo.player.stop();
+            }
+            *fade_in = None;
+            *active = None;
+            let msg = err.to_string();
+            tracing::error!("{msg}");
+            let _ = event_tx.send(AudioEvent::Error(msg));
+        }
+    }
+}
+
+fn open_file_decoder(
+    path: PathBuf,
+    total_len: u64,
+    format_hint: Option<&'static str>,
+) -> Result<Decoder<BufReader<File>>, AudioError> {
+    let file = File::open(&path).map_err(|e| AudioError::Stream(e.to_string()))?;
+    let mut builder = Decoder::builder()
+        .with_data(BufReader::new(file))
+        .with_byte_len(total_len)
+        .with_seekable(true);
+    if let Some(hint) = format_hint {
+        builder = builder.with_hint(hint);
+    }
+    builder
+        .build()
+        .map_err(|e| AudioError::Decode(e.to_string()))
+}
+
 fn open_chunked_decoder(
     runtime: Arc<Runtime>,
     url: String,
@@ -754,4 +1791,326 @@ fn open_chunked_decoder(
     builder
         .build()
         .map_err(|e| AudioError::Decode(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZero;
+
+    struct StereoTestSource {
+        samples: Vec<f32>,
+        idx: usize,
+        sample_rate: u32,
+    }
+
+    impl Iterator for StereoTestSource {
+        type Item = f32;
+
+        fn next(&mut self) -> Option<f32> {
+            let v = self.samples.get(self.idx).copied()?;
+            self.idx += 1;
+            Some(v)
+        }
+    }
+
+    impl Source for StereoTestSource {
+        fn current_span_len(&self) -> Option<usize> {
+            None
+        }
+
+        fn channels(&self) -> rodio::ChannelCount {
+            NonZero::new(2).unwrap()
+        }
+
+        fn sample_rate(&self) -> rodio::SampleRate {
+            NonZero::new(self.sample_rate).unwrap()
+        }
+
+        fn total_duration(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        let sum: f32 = samples.iter().map(|s| s * s).sum();
+        (sum / samples.len().max(1) as f32).sqrt()
+    }
+
+    #[test]
+    fn karaoke_stereo_parity_preserved_when_toggled_mid_stream() {
+        let sr = 48_000u32;
+        let frames = 4800usize;
+        let mut center_vocal = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 / sr as f32;
+            let v = 0.6 * (TAU * 1000.0 * t).sin();
+            center_vocal.push(v);
+            center_vocal.push(v);
+        }
+
+        let params = Arc::new(KaraokeDspParams::new(KaraokeSettings {
+            enabled: false,
+            vocal_reduction: 1.0,
+            ..Default::default()
+        }));
+        let mut source = KaraokeSource::new(
+            StereoTestSource {
+                samples: center_vocal.clone(),
+                idx: 0,
+                sample_rate: sr,
+            },
+            params.clone(),
+        );
+
+        // Consume an odd number of samples (101) while bypassed, then enable Karaoke.
+        for _ in 0..101 {
+            let _ = source.next().expect("sample");
+        }
+        params.update(KaraokeSettings {
+            enabled: true,
+            method: KaraokeMethod::HardPhaseCancel,
+            vocal_reduction: 1.0,
+            ..Default::default()
+        });
+        let rest: Vec<f32> = source.collect();
+        // Skip first 40ms transient after toggle
+        let tail_rms = rms(&rest[3840..]);
+        let in_rms = rms(&center_vocal[3840..]);
+        assert!(
+            tail_rms < in_rms * 0.05,
+            "expected clean vocal cancellation after odd-offset toggle, got in={in_rms} out={tail_rms}"
+        );
+    }
+
+    #[test]
+    fn karaoke_hard_phase_cancel_attenuates_vocals_and_sibilance_keeps_bass_and_sides() {
+        let sr = 48_000u32;
+        let frames = 14400usize; // 300 ms
+        let mut center_vocal = Vec::with_capacity(frames * 2);
+        let mut center_sibilance = Vec::with_capacity(frames * 2);
+        let mut center_bass = Vec::with_capacity(frames * 2);
+        let mut side_only = Vec::with_capacity(frames * 2);
+
+        for i in 0..frames {
+            let t = i as f32 / sr as f32;
+            let v = 0.6 * (TAU * 1000.0 * t).sin();
+            center_vocal.push(v);
+            center_vocal.push(v);
+
+            let sib = 0.5 * (TAU * 5000.0 * t).sin();
+            center_sibilance.push(sib);
+            center_sibilance.push(sib);
+
+            let b = 0.6 * (TAU * 75.0 * t).sin();
+            center_bass.push(b);
+            center_bass.push(b);
+
+            let s = 0.5 * (TAU * 1000.0 * t).sin();
+            side_only.push(s);
+            side_only.push(-s);
+        }
+
+        let params = Arc::new(KaraokeDspParams::new(KaraokeSettings {
+            enabled: true,
+            method: KaraokeMethod::HardPhaseCancel,
+            vocal_reduction: 1.0,
+            low_cut_hz: 140.0,
+            high_cut_hz: 10000.0,
+            side_boost: 1.25,
+            ..Default::default()
+        }));
+
+        let out_vocal: Vec<f32> = KaraokeSource::new(
+            StereoTestSource {
+                samples: center_vocal.clone(),
+                idx: 0,
+                sample_rate: sr,
+            },
+            params.clone(),
+        )
+        .collect();
+        let out_sib: Vec<f32> = KaraokeSource::new(
+            StereoTestSource {
+                samples: center_sibilance.clone(),
+                idx: 0,
+                sample_rate: sr,
+            },
+            params.clone(),
+        )
+        .collect();
+        let out_bass: Vec<f32> = KaraokeSource::new(
+            StereoTestSource {
+                samples: center_bass.clone(),
+                idx: 0,
+                sample_rate: sr,
+            },
+            params.clone(),
+        )
+        .collect();
+        let out_side: Vec<f32> = KaraokeSource::new(
+            StereoTestSource {
+                samples: side_only.clone(),
+                idx: 0,
+                sample_rate: sr,
+            },
+            params,
+        )
+        .collect();
+
+        let skip = 4800; // skip 50ms LR4 transient
+        let vocal_in_rms = rms(&center_vocal[skip..]);
+        let vocal_out_rms = rms(&out_vocal[skip..]);
+        assert!(
+            vocal_out_rms < vocal_in_rms * 0.05,
+            "expected >26dB 1kHz vocal attenuation, got in={vocal_in_rms} out={vocal_out_rms}"
+        );
+
+        let sib_in_rms = rms(&center_sibilance[skip..]);
+        let sib_out_rms = rms(&out_sib[skip..]);
+        assert!(
+            sib_out_rms < sib_in_rms * 0.05,
+            "expected >26dB 5kHz sibilance attenuation, got in={sib_in_rms} out={sib_out_rms}"
+        );
+
+        let bass_in_rms = rms(&center_bass[skip..]);
+        let bass_out_rms = rms(&out_bass[skip..]);
+        assert!(
+            bass_out_rms > bass_in_rms * 0.75,
+            "expected bass preservation, got in={bass_in_rms} out={bass_out_rms}"
+        );
+
+        let side_in_rms = rms(&side_only[skip..]);
+        let side_out_rms = rms(&out_side[skip..]);
+        assert!(
+            side_out_rms >= side_in_rms * 1.10,
+            "expected side boost, got in={side_in_rms} out={side_out_rms}"
+        );
+    }
+
+    #[test]
+    fn karaoke_spectral_stft_suppresses_center_keeps_wide_stereo_and_bass() {
+        let sr = 48_000u32;
+        let frames = 12_000usize; // 250 ms
+        let mut center_vocal = Vec::with_capacity(frames * 2);
+        let mut wide_instrument = Vec::with_capacity(frames * 2);
+        let mut center_bass = Vec::with_capacity(frames * 2);
+
+        for i in 0..frames {
+            let t = i as f32 / sr as f32;
+            let v = 0.6 * (TAU * 1000.0 * t).sin();
+            center_vocal.push(v);
+            center_vocal.push(v);
+
+            let inst = 0.5 * (TAU * 1000.0 * t).sin();
+            wide_instrument.push(inst);
+            wide_instrument.push(-inst);
+
+            let b = 0.6 * (TAU * 75.0 * t).sin();
+            center_bass.push(b);
+            center_bass.push(b);
+        }
+
+        let params = Arc::new(KaraokeDspParams::new(KaraokeSettings {
+            enabled: true,
+            method: KaraokeMethod::SpectralCenter,
+            vocal_reduction: 1.0,
+            low_cut_hz: 140.0,
+            high_cut_hz: 10000.0,
+            side_boost: 1.20,
+            spectral_aggressiveness: 2.0,
+            spectral_pan_tolerance: 0.15,
+            ..Default::default()
+        }));
+
+        let out_vocal: Vec<f32> = KaraokeSource::new(
+            StereoTestSource {
+                samples: center_vocal.clone(),
+                idx: 0,
+                sample_rate: sr,
+            },
+            params.clone(),
+        )
+        .collect();
+        let out_wide: Vec<f32> = KaraokeSource::new(
+            StereoTestSource {
+                samples: wide_instrument.clone(),
+                idx: 0,
+                sample_rate: sr,
+            },
+            params.clone(),
+        )
+        .collect();
+        let out_bass: Vec<f32> = KaraokeSource::new(
+            StereoTestSource {
+                samples: center_bass.clone(),
+                idx: 0,
+                sample_rate: sr,
+            },
+            params,
+        )
+        .collect();
+
+        // Skip initial 3-hop STFT warm-up (~3072 stereo samples)
+        let skip = 6144;
+        assert!(out_vocal.iter().all(|s| s.is_finite()));
+        let vocal_in = rms(&center_vocal[skip..]);
+        let vocal_out = rms(&out_vocal[skip..]);
+        assert!(
+            vocal_out < vocal_in * 0.10,
+            "expected spectral suppression of center vocal, got in={vocal_in} out={vocal_out}"
+        );
+
+        let wide_in = rms(&wide_instrument[skip..]);
+        let wide_out = rms(&out_wide[skip..]);
+        assert!(
+            wide_out > wide_in * 0.90,
+            "expected wide stereo preservation, got in={wide_in} out={wide_out}"
+        );
+
+        let bass_in = rms(&center_bass[skip..]);
+        let bass_out = rms(&out_bass[skip..]);
+        assert!(
+            bass_out > bass_in * 0.85,
+            "expected sub-bass preservation, got in={bass_in} out={bass_out}"
+        );
+    }
+
+    #[test]
+    fn audio_cache_enforces_five_track_lru_with_pins() {
+        let dir = std::env::temp_dir().join(format!(
+            "echo-audio-cache-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut cache = AudioCache::new(dir.clone());
+        let make_entry = |id: &str| {
+            let p = dir.join(format!("{id}.audio"));
+            fs::write(&p, b"test-audio").expect("write dummy");
+            CachedAudioEntry {
+                path: p,
+                total_len: 10,
+                format_hint: Some("m4a"),
+                release_year: None,
+            }
+        };
+
+        for id in ["t1", "t2", "t3", "t4", "t5"] {
+            cache.insert(id.to_string(), make_entry(id));
+        }
+        assert_eq!(cache.entries.len(), 5);
+
+        // Pin t1 so inserting t6 evicts t2 (the oldest unpinned entry) instead of t1.
+        cache.set_pinned(vec!["t1".to_string()]);
+        cache.insert("t6".to_string(), make_entry("t6"));
+        assert_eq!(cache.entries.len(), 5);
+        assert!(cache.contains("t1"));
+        assert!(!cache.contains("t2"));
+        assert!(!cache.entry_path("t2", "audio").exists());
+        assert!(cache.contains("t6"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -171,6 +171,60 @@ impl YouTubeMusicService {
         })
     }
 
+    pub async fn search_instrumental_candidates(
+        &self,
+        title: &str,
+        artist: &str,
+        original_id: &str,
+        target_duration_secs: u32,
+    ) -> Result<Vec<Track>, YtmError> {
+        let clean_title = clean_search_title(title);
+        let clean_artist = primary_search_artist(artist);
+        let q = self.client.query();
+
+        let query_inst = format!("{clean_title} {clean_artist} instrumental")
+            .trim()
+            .to_string();
+        let mut tracks: Vec<Track> = q
+            .music_search_tracks(&query_inst)
+            .await
+            .map_err(|e| YtmError::Request(e.to_string()))?
+            .items
+            .items
+            .into_iter()
+            .map(map_track)
+            .collect();
+
+        let has_close_duration = target_duration_secs > 0
+            && tracks
+                .iter()
+                .any(|t| t.id != original_id && t.duration_secs.abs_diff(target_duration_secs) <= 10);
+
+        if !has_close_duration {
+            let query_karaoke = format!("{clean_title} {clean_artist} karaoke")
+                .trim()
+                .to_string();
+            if let Ok(res) = q.music_search_tracks(&query_karaoke).await {
+                tracks.extend(res.items.items.into_iter().map(map_track));
+            }
+        }
+
+        tracks.retain(|t| t.id != original_id);
+        dedup_tracks(&mut tracks);
+        tracks.sort_by(|a, b| {
+            let sa = score_instrumental_candidate(a, title, target_duration_secs);
+            let sb = score_instrumental_candidate(b, title, target_duration_secs);
+            sb.cmp(&sa)
+                .then_with(|| {
+                    a.duration_secs
+                        .abs_diff(target_duration_secs)
+                        .cmp(&b.duration_secs.abs_diff(target_duration_secs))
+                })
+        });
+        tracks.truncate(6);
+        Ok(tracks)
+    }
+
     pub async fn fetch_collection_tracks(
         &self,
         id: &str,
@@ -213,6 +267,23 @@ impl YouTubeMusicService {
                 })
                 .collect())
         }
+    }
+
+    pub async fn fetch_ytm_lyrics(&self, video_id: &str) -> Result<Option<String>, YtmError> {
+        let q = self.client.query();
+        let details = q
+            .music_details(video_id)
+            .await
+            .map_err(|e| YtmError::Request(e.to_string()))?;
+        let Some(lyrics_id) = details.lyrics_id else {
+            return Ok(None);
+        };
+        let lyrics = q
+            .music_lyrics(&lyrics_id)
+            .await
+            .map_err(|e| YtmError::Request(e.to_string()))?;
+        let body = lyrics.body.trim();
+        Ok((!body.is_empty()).then(|| body.to_string()))
     }
 
     pub async fn fetch_track_metadata(
@@ -958,12 +1029,77 @@ pub(crate) fn extract_signature_timestamp(base_js: &str) -> Option<u64> {
     digits.parse::<u64>().ok().filter(|n| *n > 0)
 }
 
+pub(crate) fn clean_search_title(raw: &str) -> String {
+    raw.split('(')
+        .next()
+        .unwrap_or(raw)
+        .split('[')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .to_string()
+}
+
+pub(crate) fn primary_search_artist(raw: &str) -> String {
+    raw.split(',').next().unwrap_or(raw).trim().to_string()
+}
+
+pub(crate) fn score_instrumental_candidate(
+    candidate: &Track,
+    orig_title: &str,
+    target_duration_secs: u32,
+) -> i32 {
+    let lower = candidate.title.to_lowercase();
+    let orig_lower = orig_title.to_lowercase();
+    let mut score: i32 = 0;
+
+    for (kw, pts) in [
+        ("instrumental", 45),
+        ("off vocal", 45),
+        ("no vocals", 40),
+        ("without vocals", 40),
+        ("karaoke", 35),
+        ("backing track", 30),
+        ("minus one", 30),
+    ] {
+        if lower.contains(kw) {
+            score += pts;
+        }
+    }
+
+    if target_duration_secs > 0 && candidate.duration_secs > 0 {
+        let diff = candidate.duration_secs.abs_diff(target_duration_secs);
+        if diff <= 3 {
+            score += 50;
+        } else if diff <= 6 {
+            score += 35;
+        } else if diff <= 10 {
+            score += 15;
+        } else if diff > 45 {
+            score -= 80;
+        } else if diff > 20 {
+            score -= 40;
+        }
+    }
+
+    for bad in [
+        "slowed", "sped up", "nightcore", "8d", "remix", "cover", "live", "piano", "8-bit", "lofi",
+    ] {
+        if lower.contains(bad) && !orig_lower.contains(bad) {
+            score -= 35;
+        }
+    }
+
+    score
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         extract_player_id, extract_signature_timestamp, extract_year, parse_content_range_total,
-        upgrade_artwork_url,
+        score_instrumental_candidate, upgrade_artwork_url,
     };
+    use crate::models::Track;
 
     #[test]
     fn parses_content_range_total_bytes() {
@@ -1007,5 +1143,33 @@ mod tests {
         assert_eq!(extract_year("2024-03-15").as_deref(), Some("2024"));
         assert_eq!(extract_year("2019").as_deref(), Some("2019"));
         assert_eq!(extract_year("unknown"), None);
+    }
+
+    #[test]
+    fn scores_duration_matched_instrumental_highest() {
+        let mk = |id: &str, title: &str, dur: u32| Track {
+            id: id.to_string(),
+            title: title.to_string(),
+            artist: "Artist".to_string(),
+            artist_id: None,
+            album: None,
+            album_id: None,
+            year: None,
+            duration_secs: dur,
+            thumbnail_url: None,
+        };
+        let exact_inst = mk("1", "Song Title (Instrumental)", 201);
+        let slowed = mk("2", "Song Title (Slowed + Reverb Instrumental)", 230);
+        let wrong_dur = mk("3", "Song Title (Instrumental)", 260);
+        let cover = mk("4", "Song Title (Acoustic Cover Karaoke)", 200);
+
+        let s_exact = score_instrumental_candidate(&exact_inst, "Song Title", 200);
+        let s_slowed = score_instrumental_candidate(&slowed, "Song Title", 200);
+        let s_wrong = score_instrumental_candidate(&wrong_dur, "Song Title", 200);
+        let s_cover = score_instrumental_candidate(&cover, "Song Title", 200);
+
+        assert!(s_exact > s_slowed);
+        assert!(s_exact > s_wrong);
+        assert!(s_exact > s_cover);
     }
 }

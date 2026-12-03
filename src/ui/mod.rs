@@ -1,6 +1,7 @@
 pub mod carousel;
 pub mod dashboard;
 pub mod expanded;
+pub mod lyrics_motion;
 pub mod motion;
 pub mod playback_bar;
 pub mod root;

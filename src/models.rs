@@ -25,6 +25,40 @@ pub struct AlbumItem {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomPlaylist {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    #[serde(default)]
+    pub tracks: Vec<Track>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl CustomPlaylist {
+    pub fn to_album_item(&self) -> AlbumItem {
+        let count = self.tracks.len();
+        let subtitle = format!(
+            "Playlist • {count} {}",
+            if count == 1 { "song" } else { "songs" }
+        );
+        let thumbnail_url = self
+            .cover_url
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.tracks.first().and_then(|t| t.thumbnail_url.clone()));
+        AlbumItem {
+            id: self.id.clone(),
+            title: self.name.clone(),
+            subtitle,
+            thumbnail_url,
+            is_playlist: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtistItem {
     pub id: String,
     pub name: String,
@@ -43,14 +77,28 @@ pub enum LyricsSource {
     BetterLyricsUnison,
     BetterLyricsApi,
     Lrclib,
+    YouTubeMusic,
+    NetEase,
 }
 
 impl LyricsSource {
+    pub fn all() -> [Self; 5] {
+        [
+            Self::BetterLyricsUnison,
+            Self::BetterLyricsApi,
+            Self::Lrclib,
+            Self::NetEase,
+            Self::YouTubeMusic,
+        ]
+    }
+
     pub fn display_name(self) -> &'static str {
         match self {
             Self::BetterLyricsUnison => "Better Lyrics Unison",
             Self::BetterLyricsApi => "Better Lyrics",
             Self::Lrclib => "LRCLIB",
+            Self::YouTubeMusic => "YouTube Music",
+            Self::NetEase => "NetEase",
         }
     }
 
@@ -59,8 +107,18 @@ impl LyricsSource {
             Self::BetterLyricsUnison => "Syllable / Word",
             Self::BetterLyricsApi => "Syllable / Line",
             Self::Lrclib => "Line / Plain",
+            Self::YouTubeMusic => "Plain / YTM",
+            Self::NetEase => "Line / Synced",
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LyricsSourceAttemptStatus {
+    Found,
+    NotFound,
+    Error(String),
+    Skipped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +153,14 @@ pub struct LyricLine {
     pub translation_text: Option<String>,
     #[serde(default)]
     pub romanization_text: Option<String>,
+    #[serde(default)]
+    pub secondary_voice: bool,
+    #[serde(default)]
+    pub background_start_ms: Option<u64>,
+    #[serde(default)]
+    pub background_end_ms: Option<u64>,
+    #[serde(default)]
+    pub background_words: Vec<LyricWord>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -164,6 +230,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_bounce_level() -> f32 {
+    1.0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LyricsSettings {
@@ -180,6 +250,8 @@ pub struct LyricsSettings {
     pub offset_ms: i64,
     pub stylized_animations: bool,
     pub letter_wave: bool,
+    #[serde(default = "default_bounce_level")]
+    pub bounce_level: f32,
     pub auto_scroll_unsynced: bool,
     pub translate_lyrics: bool,
     pub translation_lang: String,
@@ -201,6 +273,7 @@ impl Default for LyricsSettings {
             offset_ms: 0,
             stylized_animations: true,
             letter_wave: false,
+            bounce_level: 1.0,
             auto_scroll_unsynced: true,
             translate_lyrics: false,
             translation_lang: "en".to_string(),
@@ -218,7 +291,28 @@ impl Default for LyricsSettings {
                     source: LyricsSource::Lrclib,
                     enabled: true,
                 },
+                LyricsSourcePref {
+                    source: LyricsSource::NetEase,
+                    enabled: true,
+                },
+                LyricsSourcePref {
+                    source: LyricsSource::YouTubeMusic,
+                    enabled: true,
+                },
             ],
+        }
+    }
+}
+
+impl LyricsSettings {
+    pub fn normalize_sources(&mut self) {
+        for src in LyricsSource::all() {
+            if !self.source_order.iter().any(|p| p.source == src) {
+                self.source_order.push(LyricsSourcePref {
+                    source: src,
+                    enabled: true,
+                });
+            }
         }
     }
 }
@@ -230,9 +324,221 @@ pub enum SettingsTab {
     Look,
     Motion,
     Audio,
+    Karaoke,
     Lyrics,
     Display,
     About,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum KaraokeMethod {
+    #[default]
+    HardPhaseCancel,
+    SpectralCenter,
+    YtmInstrumental,
+    AiStemSeparation,
+}
+
+impl KaraokeMethod {
+    pub fn all() -> [Self; 4] {
+        [
+            Self::HardPhaseCancel,
+            Self::SpectralCenter,
+            Self::YtmInstrumental,
+            Self::AiStemSeparation,
+        ]
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::HardPhaseCancel => "Hard Phase Cancel",
+            Self::SpectralCenter => "Spectral STFT",
+            Self::YtmInstrumental => "YTM Instrumental",
+            Self::AiStemSeparation => "AI Stem Separation",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::HardPhaseCancel => "Hard L-R",
+            Self::SpectralCenter => "Spectral",
+            Self::YtmInstrumental => "YTM Inst",
+            Self::AiStemSeparation => "AI Stem",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::HardPhaseCancel => "Instant 24 dB/oct Linkwitz-Riley M/S with adaptive pan balance.",
+            Self::SpectralCenter => "Real-time 2048-pt STFT coherence masking for vocals & reverb.",
+            Self::YtmInstrumental => "Auto-swaps to a duration-matched YouTube Music instrumental.",
+            Self::AiStemSeparation => "Local ONNX MDX-Net neural stem separation (DirectML / CPU).",
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::SpectralCenter,
+            2 => Self::YtmInstrumental,
+            3 => Self::AiStemSeparation,
+            _ => Self::HardPhaseCancel,
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::HardPhaseCancel => 0,
+            Self::SpectralCenter => 1,
+            Self::YtmInstrumental => 2,
+            Self::AiStemSeparation => 3,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum KaraokeDspFallback {
+    #[default]
+    HardPhaseCancel,
+    SpectralCenter,
+}
+
+impl KaraokeDspFallback {
+    pub fn all() -> [Self; 2] {
+        [Self::HardPhaseCancel, Self::SpectralCenter]
+    }
+
+    pub fn to_method(self) -> KaraokeMethod {
+        match self {
+            Self::HardPhaseCancel => KaraokeMethod::HardPhaseCancel,
+            Self::SpectralCenter => KaraokeMethod::SpectralCenter,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::HardPhaseCancel => "Hard Phase Cancel",
+            Self::SpectralCenter => "Spectral STFT",
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::SpectralCenter,
+            _ => Self::HardPhaseCancel,
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::HardPhaseCancel => 0,
+            Self::SpectralCenter => 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum KaraokeRuntimeStatus {
+    #[default]
+    Off,
+    DspActive(KaraokeMethod),
+    SearchingYtm,
+    YtmMatched {
+        matched: Track,
+        candidates: Vec<Track>,
+    },
+    YtmFallbackDsp {
+        reason: String,
+        candidates: Vec<Track>,
+    },
+    AiModelMissing,
+    AiDownloadingModel {
+        progress: f32,
+    },
+    AiSeparating {
+        progress: f32,
+        using_preview: bool,
+        backend: String,
+    },
+    AiReady {
+        track_id: String,
+        backend: String,
+    },
+    Error(String),
+}
+
+impl KaraokeRuntimeStatus {
+    pub fn badge_label(&self) -> Option<String> {
+        match self {
+            Self::Off => None,
+            Self::DspActive(m) => Some(m.short_label().to_string()),
+            Self::SearchingYtm => Some("Searching...".to_string()),
+            Self::YtmMatched { .. } => Some("YTM Inst".to_string()),
+            Self::YtmFallbackDsp { .. } => Some("DSP Fallback".to_string()),
+            Self::AiModelMissing => Some("AI Model Needed".to_string()),
+            Self::AiDownloadingModel { progress } => {
+                Some(format!("Model {}%", (progress.clamp(0.0, 1.0) * 100.0).round() as u32))
+            }
+            Self::AiSeparating { progress, .. } => {
+                Some(format!("AI {}%", (progress.clamp(0.0, 1.0) * 100.0).round() as u32))
+            }
+            Self::AiReady { .. } => Some("AI Ready".to_string()),
+            Self::Error(_) => Some("Karaoke Err".to_string()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KaraokeSettings {
+    pub enabled: bool,
+    pub method: KaraokeMethod,
+    pub fallback_dsp: KaraokeDspFallback,
+    pub vocal_reduction: f32,
+    pub low_cut_hz: f32,
+    pub high_cut_hz: f32,
+    pub side_boost: f32,
+    pub spectral_aggressiveness: f32,
+    pub spectral_pan_tolerance: f32,
+    pub ytm_max_duration_diff_secs: u32,
+    pub ai_preview_dsp: bool,
+}
+
+impl Default for KaraokeSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            method: KaraokeMethod::HardPhaseCancel,
+            fallback_dsp: KaraokeDspFallback::HardPhaseCancel,
+            vocal_reduction: 1.0,
+            low_cut_hz: 140.0,
+            high_cut_hz: 10000.0,
+            side_boost: 1.25,
+            spectral_aggressiveness: 2.0,
+            spectral_pan_tolerance: 0.15,
+            ytm_max_duration_diff_secs: 5,
+            ai_preview_dsp: true,
+        }
+    }
+}
+
+impl KaraokeSettings {
+    pub fn clamped(self) -> Self {
+        let low = self.low_cut_hz.clamp(80.0, 350.0);
+        let high = self.high_cut_hz.clamp(3000.0, 16000.0).max(low + 500.0);
+        Self {
+            enabled: self.enabled,
+            method: self.method,
+            fallback_dsp: self.fallback_dsp,
+            vocal_reduction: self.vocal_reduction.clamp(0.0, 1.0),
+            low_cut_hz: low,
+            high_cut_hz: high,
+            side_boost: self.side_boost.clamp(1.0, 1.8),
+            spectral_aggressiveness: self.spectral_aggressiveness.clamp(0.5, 4.0),
+            spectral_pan_tolerance: self.spectral_pan_tolerance.clamp(0.0, 0.5),
+            ytm_max_duration_diff_secs: self.ytm_max_duration_diff_secs.clamp(2, 15),
+            ai_preview_dsp: self.ai_preview_dsp,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -292,7 +598,7 @@ pub struct MotionSettings {
 impl Default for MotionSettings {
     fn default() -> Self {
         Self {
-            fluidness: 1.0,
+            fluidness: 0.20,
             sleek_curves: true,
         }
     }
@@ -330,6 +636,7 @@ pub struct EchoPreferencesExport {
     pub lyrics_settings: LyricsSettings,
     pub shader_settings: ShaderSettings,
     pub motion_settings: MotionSettings,
+    pub karaoke_settings: KaraokeSettings,
     pub crossfade_enabled: bool,
     pub crossfade_intensity: f32,
 }
@@ -341,6 +648,7 @@ impl Default for EchoPreferencesExport {
             lyrics_settings: LyricsSettings::default(),
             shader_settings: ShaderSettings::default(),
             motion_settings: MotionSettings::default(),
+            karaoke_settings: KaraokeSettings::default(),
             crossfade_enabled: false,
             crossfade_intensity: 0.50,
         }
@@ -387,6 +695,18 @@ pub enum Route {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlaylistModalRequest {
+    Create {
+        initial_track: Option<Track>,
+    },
+    Edit {
+        playlist_id: String,
+        name: String,
+        cover_url: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadState<T> {
     Idle,
     Loading,
@@ -428,5 +748,33 @@ mod tests {
             let back: LyricsSettings = serde_json::from_str(&json).expect("deserialize settings");
             assert_eq!(back.theme, theme);
         }
+    }
+
+    #[test]
+    fn legacy_lyrics_settings_migrates_new_sources() {
+        let legacy_json = r#"{
+            "source_order": [
+                {"source": "BetterLyricsUnison", "enabled": true},
+                {"source": "BetterLyricsApi", "enabled": false},
+                {"source": "Lrclib", "enabled": true}
+            ]
+        }"#;
+        let mut parsed: LyricsSettings =
+            serde_json::from_str(legacy_json).expect("deserialize legacy settings");
+        parsed.normalize_sources();
+        assert_eq!(parsed.source_order.len(), 5);
+        assert!(!parsed.source_order[1].enabled);
+        assert!(
+            parsed
+                .source_order
+                .iter()
+                .any(|p| p.source == LyricsSource::YouTubeMusic && p.enabled)
+        );
+        assert!(
+            parsed
+                .source_order
+                .iter()
+                .any(|p| p.source == LyricsSource::NetEase && p.enabled)
+        );
     }
 }

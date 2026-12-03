@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{Context, RenderImage, Task};
@@ -8,13 +9,15 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::models::{
-    AlbumItem, AmbientPalette, ArtistItem, EchoPreferencesExport, ExpandedTab, LoadState,
-    LyricsAlign, LyricsData, LyricsSettings, LyricsTheme, MotionSettings, RepeatMode, Route,
-    SearchResults, ShaderSettings, Track,
+    AlbumItem, AmbientPalette, ArtistItem, CustomPlaylist, EchoPreferencesExport, ExpandedTab,
+    KaraokeMethod, KaraokeRuntimeStatus, KaraokeSettings, LoadState, LyricsAlign, LyricsData,
+    LyricsSettings, LyricsSource, LyricsSourceAttemptStatus, LyricsTheme, MotionSettings,
+    PlaylistModalRequest, RepeatMode, Route, SearchResults, ShaderSettings, Track,
 };
 use crate::services::audio::{AudioCommand, AudioEvent, AudioHandle};
-use crate::services::lyrics::LyricsService;
+use crate::services::lyrics::{LyricsFetchOptions, LyricsFetchOutcome, LyricsService};
 use crate::services::smtc::{SmtcAction, WindowsSmtc};
+use crate::services::stem_separator::StemSeparatorService;
 use crate::services::storage::{
     ImageCache, LocalStore, build_frosted_backdrop, build_shader_frames,
 };
@@ -24,6 +27,7 @@ pub struct Services {
     pub runtime: Arc<Runtime>,
     pub ytm: Arc<YouTubeMusicService>,
     pub lyrics: Arc<LyricsService>,
+    pub stem_separator: Arc<StemSeparatorService>,
     pub store: Arc<LocalStore>,
     pub images: Arc<ImageCache>,
     pub audio: AudioHandle,
@@ -40,6 +44,29 @@ impl Drop for Services {
 pub struct QueueState {
     pub tracks: Vec<Track>,
     pub current_index: Option<usize>,
+    pub history: Vec<Track>,
+    pub unshuffled_tracks: Option<Vec<Track>>,
+}
+
+fn fisher_yates_shuffle(slice: &mut [Track]) {
+    if slice.len() <= 1 {
+        return;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let mut state = nanos ^ (slice.as_ptr() as u64).rotate_left(17) ^ (slice.len() as u64);
+    if state == 0 {
+        state = 0x9e37_79b9_7f4a_7c15;
+    }
+    for i in (1..slice.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let j = (state as usize) % (i + 1);
+        slice.swap(i, j);
+    }
 }
 
 impl QueueState {
@@ -47,14 +74,28 @@ impl QueueState {
         self.current_index.and_then(|idx| self.tracks.get(idx))
     }
 
+    fn push_history(&mut self, track: Track) {
+        if self.history.last().is_some_and(|t| t.id == track.id) {
+            return;
+        }
+        self.history.push(track);
+        if self.history.len() > 100 {
+            self.history.remove(0);
+        }
+    }
+
     #[cfg(test)]
     pub fn play_single(&mut self, track: Track) -> Track {
         self.tracks = vec![track.clone()];
         self.current_index = Some(0);
+        self.history.clear();
+        self.unshuffled_tracks = None;
         track
     }
 
     pub fn play_list(&mut self, tracks: Vec<Track>, start_index: usize) -> Option<Track> {
+        self.history.clear();
+        self.unshuffled_tracks = None;
         if tracks.is_empty() {
             self.tracks.clear();
             self.current_index = None;
@@ -64,6 +105,39 @@ impl QueueState {
         self.tracks = tracks;
         self.current_index = Some(idx);
         self.current_track().cloned()
+    }
+
+    pub fn set_shuffled(&mut self, shuffled: bool) {
+        if shuffled {
+            if self.unshuffled_tracks.is_none() && self.tracks.len() > 1 {
+                self.unshuffled_tracks = Some(self.tracks.clone());
+            }
+            if let Some(cur_idx) = self.current_index
+                && cur_idx < self.tracks.len()
+            {
+                self.tracks.swap(0, cur_idx);
+                self.current_index = Some(0);
+                if self.tracks.len() > 2 {
+                    fisher_yates_shuffle(&mut self.tracks[1..]);
+                }
+            } else if self.tracks.len() > 1 {
+                fisher_yates_shuffle(&mut self.tracks);
+            }
+        } else if let Some(mut orig) = self.unshuffled_tracks.take() {
+            let current_id = self.current_track().map(|t| t.id.clone());
+            let current_ids: HashSet<String> = self.tracks.iter().map(|t| t.id.clone()).collect();
+            orig.retain(|t| current_ids.contains(&t.id));
+            let orig_ids: HashSet<String> = orig.iter().map(|t| t.id.clone()).collect();
+            for track in &self.tracks {
+                if !orig_ids.contains(&track.id) {
+                    orig.push(track.clone());
+                }
+            }
+            self.tracks = orig;
+            self.current_index = current_id
+                .and_then(|id| self.tracks.iter().position(|t| t.id == id))
+                .or_else(|| (!self.tracks.is_empty()).then_some(0));
+        }
     }
 
     pub fn append_up_next(&mut self, extra: Vec<Track>) {
@@ -162,20 +236,25 @@ impl QueueState {
         if repeat == RepeatMode::One {
             return self.current_track().cloned();
         }
-        if shuffle && self.tracks.len() > 1 {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos() as usize)
-                .unwrap_or(1);
-            let step = (nanos % (self.tracks.len() - 1)) + 1;
-            let picked = (idx + step) % self.tracks.len();
-            self.current_index = Some(picked);
-            return self.current_track().cloned();
-        }
+        let prev_track = self.tracks.get(idx).cloned();
         if idx + 1 < self.tracks.len() {
+            if let Some(prev) = prev_track {
+                self.push_history(prev);
+            }
             self.current_index = Some(idx + 1);
             self.current_track().cloned()
         } else if repeat == RepeatMode::All && !self.tracks.is_empty() {
+            if let Some(prev) = prev_track {
+                self.push_history(prev);
+            }
+            if shuffle && self.tracks.len() > 1 {
+                let last_id = self.tracks[idx].id.clone();
+                fisher_yates_shuffle(&mut self.tracks);
+                if self.tracks[0].id == last_id {
+                    let last_idx = self.tracks.len() - 1;
+                    self.tracks.swap(0, last_idx);
+                }
+            }
             self.current_index = Some(0);
             self.current_track().cloned()
         } else {
@@ -184,6 +263,16 @@ impl QueueState {
     }
 
     pub fn prev(&mut self) -> Option<Track> {
+        if let Some(last_track) = self.history.pop() {
+            if let Some(pos) = self.tracks.iter().position(|t| t.id == last_track.id) {
+                self.current_index = Some(pos);
+                return self.current_track().cloned();
+            }
+            let insert_idx = self.current_index.unwrap_or(0).min(self.tracks.len());
+            self.tracks.insert(insert_idx, last_track);
+            self.current_index = Some(insert_idx);
+            return self.current_track().cloned();
+        }
         let idx = self.current_index?;
         if idx > 0 {
             self.current_index = Some(idx - 1);
@@ -195,6 +284,11 @@ impl QueueState {
 
     pub fn jump_to(&mut self, index: usize) -> Option<Track> {
         if index < self.tracks.len() {
+            if self.current_index != Some(index)
+                && let Some(prev) = self.current_track().cloned()
+            {
+                self.push_history(prev);
+            }
             self.current_index = Some(index);
             self.current_track().cloned()
         } else {
@@ -229,6 +323,8 @@ pub struct EchoState {
     pub saved_albums: Vec<AlbumItem>,
     pub saved_track_ids: HashSet<String>,
     pub saved_album_ids: HashSet<String>,
+    pub custom_playlists: Vec<CustomPlaylist>,
+    pub playlist_modal_request: Option<PlaylistModalRequest>,
 
     pub queue: QueueState,
     pub is_playing: bool,
@@ -242,6 +338,8 @@ pub struct EchoState {
     pub lyrics_settings: LyricsSettings,
     pub shader_settings: ShaderSettings,
     pub motion_settings: MotionSettings,
+    pub karaoke_settings: KaraokeSettings,
+    pub karaoke_status: KaraokeRuntimeStatus,
     pub crossfade_enabled: bool,
     pub crossfade_intensity: f32,
     pub expanded_fullscreen: bool,
@@ -249,6 +347,7 @@ pub struct EchoState {
     pub toast_message: Option<String>,
 
     pub lyrics: LoadState<LyricsData>,
+    pub lyrics_lookup_attempts: Vec<(LyricsSource, LyricsSourceAttemptStatus)>,
     pub ambient_palette: AmbientPalette,
     pub ambient_angle_deg: f32,
     pub active_cover_hi: Option<Arc<RenderImage>>,
@@ -266,6 +365,9 @@ pub struct EchoState {
     last_progress_instant: Option<Instant>,
     active_playback_seq: u64,
     lyrics_seq: u64,
+    karaoke_seq: u64,
+    active_karaoke_override_track: Option<String>,
+    karaoke_cancel: Option<Arc<AtomicBool>>,
     live_search_seq: u64,
     toast_seq: u64,
     shader_rebuild_seq: u64,
@@ -290,6 +392,7 @@ impl EchoState {
         let saved_albums = services.store.list_saved_albums().unwrap_or_default();
         let saved_track_ids = saved_tracks.iter().map(|t| t.id.clone()).collect();
         let saved_album_ids = saved_albums.iter().map(|a| a.id.clone()).collect();
+        let custom_playlists = services.store.list_custom_playlists().unwrap_or_default();
 
         let volume = services
             .store
@@ -336,13 +439,14 @@ impl EchoState {
             Some("lyrics") => ExpandedTab::Lyrics,
             _ => ExpandedTab::UpNext,
         };
-        let lyrics_settings = services
+        let mut lyrics_settings = services
             .store
             .get_setting("lyrics_settings")
             .ok()
             .flatten()
             .and_then(|v| serde_json::from_str::<LyricsSettings>(&v).ok())
             .unwrap_or_default();
+        lyrics_settings.normalize_sources();
         let shader_settings = services
             .store
             .get_setting("shader_settings")
@@ -357,6 +461,14 @@ impl EchoState {
             .flatten()
             .and_then(|v| serde_json::from_str::<MotionSettings>(&v).ok())
             .unwrap_or_default();
+        let karaoke_settings = services
+            .store
+            .get_setting("karaoke_settings")
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str::<KaraokeSettings>(&v).ok())
+            .unwrap_or_default()
+            .clamped();
         let crossfade_enabled = services
             .store
             .get_setting("crossfade_enabled")
@@ -385,6 +497,20 @@ impl EchoState {
             enabled: crossfade_enabled,
             intensity: crossfade_intensity,
         });
+        services.audio.set_karaoke(karaoke_settings);
+
+        let initial_karaoke_status = if karaoke_settings.enabled {
+            match karaoke_settings.method {
+                KaraokeMethod::HardPhaseCancel | KaraokeMethod::SpectralCenter => {
+                    KaraokeRuntimeStatus::DspActive(karaoke_settings.method)
+                }
+                KaraokeMethod::YtmInstrumental | KaraokeMethod::AiStemSeparation => {
+                    KaraokeRuntimeStatus::DspActive(karaoke_settings.fallback_dsp.to_method())
+                }
+            }
+        } else {
+            KaraokeRuntimeStatus::Off
+        };
 
         let mut state = Self {
             services,
@@ -407,6 +533,8 @@ impl EchoState {
             saved_albums,
             saved_track_ids,
             saved_album_ids,
+            custom_playlists,
+            playlist_modal_request: None,
             queue: QueueState::default(),
             is_playing: false,
             is_buffering: false,
@@ -419,12 +547,15 @@ impl EchoState {
             lyrics_settings,
             shader_settings,
             motion_settings,
+            karaoke_settings,
+            karaoke_status: initial_karaoke_status,
             crossfade_enabled,
             crossfade_intensity,
             expanded_fullscreen: false,
             error_banner: None,
             toast_message: None,
             lyrics: LoadState::Idle,
+            lyrics_lookup_attempts: Vec::new(),
             ambient_palette: AmbientPalette::default(),
             ambient_angle_deg: 24.0,
             active_cover_hi: None,
@@ -441,6 +572,9 @@ impl EchoState {
             last_progress_instant: None,
             active_playback_seq: 0,
             lyrics_seq: 0,
+            karaoke_seq: 0,
+            active_karaoke_override_track: None,
+            karaoke_cancel: None,
             live_search_seq: 0,
             toast_seq: 0,
             shader_rebuild_seq: 0,
@@ -547,15 +681,18 @@ impl EchoState {
                 }
             }
             AudioEvent::Progress {
+                track_id,
                 position_ms,
                 duration_ms,
             } => {
-                self.position_ms = position_ms;
-                if duration_ms > 0 {
-                    self.duration_ms = duration_ms;
+                if self.current_track_id() == Some(track_id.as_str()) {
+                    self.position_ms = position_ms;
+                    if duration_ms > 0 {
+                        self.duration_ms = duration_ms;
+                    }
+                    self.last_progress_instant = Some(Instant::now());
+                    cx.notify();
                 }
-                self.last_progress_instant = Some(Instant::now());
-                cx.notify();
             }
             AudioEvent::CrossfadeNext { track_id } => {
                 if self.current_track_id() == Some(track_id.as_str()) {
@@ -972,6 +1109,16 @@ impl EchoState {
         self.expanded_fullscreen = false;
         let id = album.id.clone();
         let is_playlist = album.is_playlist;
+        if id.starts_with("local-pl-") {
+            if let Some(pl) = self.custom_playlists.iter().find(|p| p.id == id).cloned() {
+                self.route = Route::CollectionDetail(pl.to_album_item());
+                self.collection_tracks = LoadState::Loaded(pl.tracks);
+                self.prefetch_collection_images(cx);
+                self.sync_ambient_timer(cx);
+                cx.notify();
+                return;
+            }
+        }
         self.route = Route::CollectionDetail(album);
         self.collection_tracks = LoadState::Loading;
         self.sync_ambient_timer(cx);
@@ -1149,23 +1296,34 @@ impl EchoState {
     }
 
     pub fn play_collection(&mut self, album: AlbumItem, cx: &mut Context<Self>) {
+        if album.id.starts_with("local-pl-") {
+            self.play_custom_playlist(&album.id, 0, cx);
+            return;
+        }
         let ytm = self.services.ytm.clone();
         let rt = self.services.runtime.clone();
         let id = album.id;
         let is_playlist = album.is_playlist;
+        self.services.audio.send(AudioCommand::Stop);
         self.error_banner = None;
+        self.is_playing = false;
         self.is_buffering = true;
+        self.last_progress_instant = None;
         cx.notify();
 
         self.spawn_tokio(
             rt,
             async move { ytm.fetch_collection_tracks(&id, is_playlist).await },
             cx,
-            |state, res, cx| match res {
+            move |state, res, cx| match res {
                 Ok(tracks) => {
-                    let seed_id = tracks.last().map(|t| t.id.clone());
+                    let seed_id = (!is_playlist).then(|| tracks.last().map(|t| t.id.clone())).flatten();
                     if let Some(first) = state.queue.play_list(tracks, 0) {
-                        state.begin_track_playback(first, false, cx);
+                        if state.shuffle {
+                            state.queue.set_shuffled(true);
+                        }
+                        let active = state.queue.current_track().cloned().unwrap_or(first);
+                        state.begin_track_playback(active, false, cx);
                         if let Some(seed) = seed_id {
                             state.fetch_and_append_up_next(seed, state.active_playback_seq, cx);
                         }
@@ -1195,7 +1353,26 @@ impl EchoState {
     pub fn play_tracks_at(&mut self, tracks: Vec<Track>, index: usize, cx: &mut Context<Self>) {
         let fetch_up_next = tracks.len() <= 1;
         if let Some(active) = self.queue.play_list(tracks, index) {
-            self.begin_track_playback(active, fetch_up_next, cx);
+            if self.shuffle {
+                self.queue.set_shuffled(true);
+            }
+            let current = self.queue.current_track().cloned().unwrap_or(active);
+            self.begin_track_playback(current, fetch_up_next, cx);
+        }
+    }
+
+    pub fn play_playlist_tracks_at(
+        &mut self,
+        tracks: Vec<Track>,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(active) = self.queue.play_list(tracks, index) {
+            if self.shuffle {
+                self.queue.set_shuffled(true);
+            }
+            let current = self.queue.current_track().cloned().unwrap_or(active);
+            self.begin_track_playback(current, false, cx);
         }
     }
 
@@ -1210,10 +1387,40 @@ impl EchoState {
         }
         self.queue.insert_play_next(vec![track]);
         self.prefetch_queue_images(cx);
+        self.prefetch_queue_audio();
         self.show_toast(format!("Added \"{title}\" to Up Next"), cx);
     }
 
     pub fn enqueue_collection(&mut self, album: AlbumItem, cx: &mut Context<Self>) {
+        if album.id.starts_with("local-pl-") {
+            if let Some(pl) = self.custom_playlists.iter().find(|p| p.id == album.id).cloned() {
+                if pl.tracks.is_empty() {
+                    self.show_toast("Playlist is empty", cx);
+                    return;
+                }
+                let count = pl.tracks.len();
+                let title = pl.name;
+                if self.queue.current_track().is_none() {
+                    if let Some(first) = self.queue.play_list(pl.tracks, 0) {
+                        if self.shuffle {
+                            self.queue.set_shuffled(true);
+                        }
+                        let active = self.queue.current_track().cloned().unwrap_or(first);
+                        self.begin_track_playback(active, false, cx);
+                        self.show_toast(format!("Playing \"{title}\""), cx);
+                    }
+                } else {
+                    self.queue.insert_play_next(pl.tracks);
+                    self.prefetch_queue_images(cx);
+                    self.prefetch_queue_audio();
+                    self.show_toast(
+                        format!("Added {count} tracks from \"{title}\" to Up Next"),
+                        cx,
+                    );
+                }
+            }
+            return;
+        }
         let ytm = self.services.ytm.clone();
         let rt = self.services.runtime.clone();
         let id = album.id;
@@ -1239,6 +1446,7 @@ impl EchoState {
                     } else {
                         state.queue.insert_play_next(tracks);
                         state.prefetch_queue_images(cx);
+                        state.prefetch_queue_audio();
                         state.show_toast(
                             format!("Added {count} tracks from \"{album_title}\" to Up Next"),
                             cx,
@@ -1255,6 +1463,7 @@ impl EchoState {
 
     pub fn move_queue_track(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
         if self.queue.move_track(from, to) {
+            self.prefetch_queue_audio();
             cx.notify();
         }
     }
@@ -1269,6 +1478,7 @@ impl EchoState {
         let title = track.title.clone();
         self.queue.remove_at(index);
         self.queue.insert_play_next(vec![track]);
+        self.prefetch_queue_audio();
         self.show_toast(format!("Moved \"{title}\" to Play Next"), cx);
     }
 
@@ -1297,6 +1507,7 @@ impl EchoState {
                 cx.notify();
             }
         } else {
+            self.prefetch_queue_audio();
             cx.notify();
         }
     }
@@ -1319,6 +1530,9 @@ impl EchoState {
 
     pub fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
         self.shuffle = !self.shuffle;
+        self.queue.set_shuffled(self.shuffle);
+        self.prefetch_queue_images(cx);
+        self.prefetch_queue_audio();
         let _ = self
             .services
             .store
@@ -1335,6 +1549,7 @@ impl EchoState {
         if let Ok(json) = serde_json::to_string(&self.repeat_mode) {
             let _ = self.services.store.set_setting("repeat_mode", &json);
         }
+        self.prefetch_queue_audio();
         cx.notify();
     }
 
@@ -1376,7 +1591,7 @@ impl EchoState {
         self.lyrics_settings.theme = theme;
         match theme {
             LyricsTheme::Default => {
-                self.lyrics_settings.align = LyricsAlign::Center;
+                self.lyrics_settings.align = LyricsAlign::Left;
                 self.lyrics_settings.glow = true;
                 self.lyrics_settings.focus_fade = true;
                 self.lyrics_settings.stylized_animations = true;
@@ -1385,6 +1600,7 @@ impl EchoState {
                 self.lyrics_settings.line_gap = 24.0;
             }
             LyricsTheme::Hdr => {
+                self.lyrics_settings.align = LyricsAlign::Left;
                 self.lyrics_settings.glow = true;
                 self.lyrics_settings.focus_fade = true;
                 self.lyrics_settings.stylized_animations = true;
@@ -1396,7 +1612,7 @@ impl EchoState {
                 rebuild_shader = true;
             }
             LyricsTheme::Spotlight => {
-                self.lyrics_settings.align = LyricsAlign::Center;
+                self.lyrics_settings.align = LyricsAlign::Left;
                 self.lyrics_settings.glow = true;
                 self.lyrics_settings.focus_fade = true;
                 self.lyrics_settings.stylized_animations = true;
@@ -1404,6 +1620,7 @@ impl EchoState {
                 self.lyrics_settings.line_gap = 28.0;
             }
             LyricsTheme::Minimal => {
+                self.lyrics_settings.align = LyricsAlign::Left;
                 self.lyrics_settings.glow = false;
                 self.lyrics_settings.focus_fade = true;
                 self.lyrics_settings.stylized_animations = true;
@@ -1421,6 +1638,7 @@ impl EchoState {
                 self.lyrics_settings.line_gap = 26.0;
             }
             LyricsTheme::DynamicBackground => {
+                self.lyrics_settings.align = LyricsAlign::Left;
                 self.lyrics_settings.glow = true;
                 self.lyrics_settings.focus_fade = true;
                 self.lyrics_settings.stylized_animations = true;
@@ -1516,10 +1734,600 @@ impl EchoState {
         cx.notify();
     }
 
+    pub fn toggle_karaoke(&mut self, cx: &mut Context<Self>) {
+        self.karaoke_settings.enabled = !self.karaoke_settings.enabled;
+        let enabled = self.karaoke_settings.enabled;
+        if let Ok(json) = serde_json::to_string(&self.karaoke_settings) {
+            let _ = self.services.store.set_setting("karaoke_settings", &json);
+        }
+        self.sync_karaoke_pipeline(cx);
+        self.show_toast(
+            if enabled {
+                format!("Karaoke: {}", self.karaoke_settings.method.display_name())
+            } else {
+                "Karaoke mode off".to_string()
+            },
+            cx,
+        );
+    }
+
+    pub fn set_karaoke_method(&mut self, method: KaraokeMethod, cx: &mut Context<Self>) {
+        self.karaoke_settings.method = method;
+        self.karaoke_settings.enabled = true;
+        if let Ok(json) = serde_json::to_string(&self.karaoke_settings) {
+            let _ = self.services.store.set_setting("karaoke_settings", &json);
+        }
+        self.sync_karaoke_pipeline(cx);
+        self.show_toast(format!("Karaoke method: {}", method.display_name()), cx);
+    }
+
+    pub fn update_karaoke_settings(
+        &mut self,
+        f: impl FnOnce(&mut KaraokeSettings),
+        cx: &mut Context<Self>,
+    ) {
+        let prev_method = self.karaoke_settings.method;
+        let prev_enabled = self.karaoke_settings.enabled;
+        let prev_fallback = self.karaoke_settings.fallback_dsp;
+        let prev_diff = self.karaoke_settings.ytm_max_duration_diff_secs;
+        let prev_preview = self.karaoke_settings.ai_preview_dsp;
+
+        f(&mut self.karaoke_settings);
+        self.karaoke_settings = self.karaoke_settings.clamped();
+        self.services.audio.set_karaoke(self.karaoke_settings);
+        if let Ok(json) = serde_json::to_string(&self.karaoke_settings) {
+            let _ = self.services.store.set_setting("karaoke_settings", &json);
+        }
+
+        let pipeline_changed = prev_method != self.karaoke_settings.method
+            || prev_enabled != self.karaoke_settings.enabled
+            || prev_fallback != self.karaoke_settings.fallback_dsp
+            || prev_diff != self.karaoke_settings.ytm_max_duration_diff_secs
+            || prev_preview != self.karaoke_settings.ai_preview_dsp;
+
+        if pipeline_changed {
+            self.sync_karaoke_pipeline(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn select_ytm_instrumental_candidate(&mut self, candidate: Track, cx: &mut Context<Self>) {
+        let Some(orig_track) = self.current_track().cloned() else {
+            return;
+        };
+        self.karaoke_settings.enabled = true;
+        self.karaoke_settings.method = KaraokeMethod::YtmInstrumental;
+        self.services.audio.set_karaoke(self.karaoke_settings);
+        if let Ok(json) = serde_json::to_string(&self.karaoke_settings) {
+            let _ = self.services.store.set_setting("karaoke_settings", &json);
+        }
+
+        self.karaoke_seq = self.karaoke_seq.wrapping_add(1);
+        if let Some(cancel) = self.karaoke_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        let seq = self.karaoke_seq;
+        let existing_candidates = match &self.karaoke_status {
+            KaraokeRuntimeStatus::YtmMatched { candidates, .. }
+            | KaraokeRuntimeStatus::YtmFallbackDsp { candidates, .. } => candidates.clone(),
+            _ => vec![candidate.clone()],
+        };
+        self.karaoke_status = KaraokeRuntimeStatus::SearchingYtm;
+        cx.notify();
+
+        let ytm = self.services.ytm.clone();
+        let rt = self.services.runtime.clone();
+        let cand_id = candidate.id.clone();
+        let orig_id = orig_track.id.clone();
+        let orig_dur = orig_track.duration_secs;
+        self.spawn_tokio(
+            rt,
+            async move { ytm.resolve_audio_stream(&cand_id).await },
+            cx,
+            move |state, res, cx| {
+                if state.karaoke_seq != seq
+                    || state.current_track().is_none_or(|t| t.id != orig_id)
+                {
+                    return;
+                }
+                match res {
+                    Ok(resolved) => {
+                        let start_pos = Duration::from_millis(state.effective_position_ms());
+                        let start_paused = !state.is_playing;
+                        state.active_karaoke_override_track = Some(orig_id.clone());
+                        state.services.audio.send(AudioCommand::PlayUrlAt {
+                            track_id: orig_id,
+                            url: resolved.url,
+                            user_agent: resolved.user_agent,
+                            content_length: resolved.content_length,
+                            format_hint: resolved.format_hint,
+                            duration_secs: orig_dur,
+                            start_pos,
+                            start_paused,
+                            bypass_dsp: true,
+                        });
+                        let cand_title = candidate.title.clone();
+                        state.karaoke_status = KaraokeRuntimeStatus::YtmMatched {
+                            matched: candidate,
+                            candidates: existing_candidates,
+                        };
+                        state.show_toast(format!("Swapped to {cand_title}"), cx);
+                    }
+                    Err(err) => {
+                        state.services.audio.set_karaoke_dsp_bypass(false);
+                        state.karaoke_status = KaraokeRuntimeStatus::YtmFallbackDsp {
+                            reason: err.to_string(),
+                            candidates: existing_candidates,
+                        };
+                        cx.notify();
+                    }
+                }
+            },
+        );
+    }
+
+    fn swap_to_original_track_at(
+        &mut self,
+        track: &Track,
+        start_pos: Duration,
+        start_paused: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let track_id = track.id.clone();
+        let duration_secs = track.duration_secs;
+        if let Some(cached) = self.services.audio.get_cached(&track_id) {
+            self.services.audio.send(AudioCommand::PlayFileAt {
+                track_id,
+                path: cached.path,
+                total_len: cached.total_len,
+                format_hint: cached.format_hint,
+                duration_secs,
+                start_pos,
+                start_paused,
+                bypass_dsp: false,
+            });
+            return;
+        }
+
+        let seq = self.karaoke_seq;
+        let ytm = self.services.ytm.clone();
+        let rt = self.services.runtime.clone();
+        let tid_async = track_id.clone();
+        self.spawn_tokio(
+            rt,
+            async move { ytm.resolve_audio_stream(&tid_async).await },
+            cx,
+            move |state, res, cx| {
+                if state.karaoke_seq != seq
+                    || state.current_track().is_none_or(|t| t.id != track_id)
+                {
+                    return;
+                }
+                if let Ok(resolved) = res {
+                    let latest_pos = Duration::from_millis(state.effective_position_ms());
+                    let latest_paused = !state.is_playing;
+                    state.services.audio.send(AudioCommand::PlayUrlAt {
+                        track_id,
+                        url: resolved.url,
+                        user_agent: resolved.user_agent,
+                        content_length: resolved.content_length,
+                        format_hint: resolved.format_hint,
+                        duration_secs,
+                        start_pos: latest_pos,
+                        start_paused: latest_paused,
+                        bypass_dsp: false,
+                    });
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn sync_karaoke_pipeline(&mut self, cx: &mut Context<Self>) {
+        self.karaoke_seq = self.karaoke_seq.wrapping_add(1);
+        if let Some(cancel) = self.karaoke_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        let seq = self.karaoke_seq;
+        self.services.audio.set_karaoke(self.karaoke_settings);
+
+        let cur_track = self.current_track().cloned();
+        let cur_pos = Duration::from_millis(self.effective_position_ms());
+        let start_paused = !self.is_playing;
+
+        if !self.karaoke_settings.enabled {
+            self.services.audio.set_karaoke_dsp_bypass(false);
+            if let Some(overridden_id) = self.active_karaoke_override_track.take()
+                && let Some(track) = cur_track.as_ref().filter(|t| t.id == overridden_id)
+            {
+                self.swap_to_original_track_at(track, cur_pos, start_paused, cx);
+            }
+            self.karaoke_status = KaraokeRuntimeStatus::Off;
+            cx.notify();
+            return;
+        }
+
+        let method = self.karaoke_settings.method;
+        match method {
+            KaraokeMethod::HardPhaseCancel | KaraokeMethod::SpectralCenter => {
+                self.services.audio.set_karaoke_dsp_bypass(false);
+                if let Some(overridden_id) = self.active_karaoke_override_track.take()
+                    && let Some(track) = cur_track.as_ref().filter(|t| t.id == overridden_id)
+                {
+                    self.swap_to_original_track_at(track, cur_pos, start_paused, cx);
+                }
+                self.karaoke_status = KaraokeRuntimeStatus::DspActive(method);
+                cx.notify();
+            }
+            KaraokeMethod::YtmInstrumental => {
+                let Some(track) = cur_track else {
+                    self.services.audio.set_karaoke_dsp_bypass(false);
+                    self.karaoke_status = KaraokeRuntimeStatus::SearchingYtm;
+                    cx.notify();
+                    return;
+                };
+                if let Some(overridden_id) = self.active_karaoke_override_track.take()
+                    && overridden_id == track.id
+                {
+                    self.swap_to_original_track_at(&track, cur_pos, start_paused, cx);
+                } else {
+                    self.services.audio.set_karaoke_dsp_bypass(false);
+                }
+                self.karaoke_status = KaraokeRuntimeStatus::SearchingYtm;
+                cx.notify();
+
+                let ytm = self.services.ytm.clone();
+                let rt = self.services.runtime.clone();
+                let orig_id = track.id.clone();
+                let title = track.title.clone();
+                let artist = track.artist.clone();
+                let orig_dur = track.duration_secs;
+                let max_diff = self.karaoke_settings.ytm_max_duration_diff_secs;
+
+                self.spawn_tokio(
+                    rt,
+                    async move {
+                        let candidates = ytm
+                            .search_instrumental_candidates(&title, &artist, &orig_id, orig_dur)
+                            .await?;
+                        let matched_opt = candidates
+                            .iter()
+                            .find(|c| orig_dur == 0 || c.duration_secs.abs_diff(orig_dur) <= max_diff)
+                            .cloned();
+                        if let Some(matched) = matched_opt {
+                            let resolved = ytm.resolve_audio_stream(&matched.id).await?;
+                            Ok::<_, crate::error::YtmError>((Some((matched, resolved)), candidates))
+                        } else {
+                            Ok((None, candidates))
+                        }
+                    },
+                    cx,
+                    move |state, res, cx| {
+                        if state.karaoke_seq != seq
+                            || state.current_track().is_none_or(|t| t.id != track.id)
+                        {
+                            return;
+                        }
+                        match res {
+                            Ok((Some((matched, resolved)), candidates)) => {
+                                let latest_pos =
+                                    Duration::from_millis(state.effective_position_ms());
+                                let latest_paused = !state.is_playing;
+                                state.active_karaoke_override_track = Some(track.id.clone());
+                                state.services.audio.send(AudioCommand::PlayUrlAt {
+                                    track_id: track.id.clone(),
+                                    url: resolved.url,
+                                    user_agent: resolved.user_agent,
+                                    content_length: resolved.content_length,
+                                    format_hint: resolved.format_hint,
+                                    duration_secs: orig_dur,
+                                    start_pos: latest_pos,
+                                    start_paused: latest_paused,
+                                    bypass_dsp: true,
+                                });
+                                let matched_title = matched.title.clone();
+                                state.karaoke_status = KaraokeRuntimeStatus::YtmMatched {
+                                    matched,
+                                    candidates,
+                                };
+                                state.show_toast(
+                                    format!("YTM instrumental: {matched_title}"),
+                                    cx,
+                                );
+                            }
+                            Ok((None, candidates)) => {
+                                state.services.audio.set_karaoke_dsp_bypass(false);
+                                state.karaoke_status = KaraokeRuntimeStatus::YtmFallbackDsp {
+                                    reason: format!(
+                                        "No match within ±{max_diff}s; using {}",
+                                        state.karaoke_settings.fallback_dsp.display_name()
+                                    ),
+                                    candidates,
+                                };
+                                cx.notify();
+                            }
+                            Err(err) => {
+                                state.services.audio.set_karaoke_dsp_bypass(false);
+                                state.karaoke_status = KaraokeRuntimeStatus::YtmFallbackDsp {
+                                    reason: err.to_string(),
+                                    candidates: Vec::new(),
+                                };
+                                cx.notify();
+                            }
+                        }
+                    },
+                );
+            }
+            KaraokeMethod::AiStemSeparation => {
+                if !self.services.stem_separator.is_model_installed() {
+                    self.services
+                        .audio
+                        .set_karaoke_dsp_bypass(!self.karaoke_settings.ai_preview_dsp);
+                    self.karaoke_status = KaraokeRuntimeStatus::AiModelMissing;
+                    cx.notify();
+                    return;
+                }
+                let Some(track) = cur_track else {
+                    self.services.audio.set_karaoke_dsp_bypass(false);
+                    self.karaoke_status = KaraokeRuntimeStatus::AiReady {
+                        track_id: String::new(),
+                        backend: self.services.stem_separator.active_backend_label(),
+                    };
+                    cx.notify();
+                    return;
+                };
+
+                if let Some((wav_path, wav_len)) =
+                    self.services.stem_separator.get_cached_stem(&track.id)
+                {
+                    let backend = self.services.stem_separator.active_backend_label();
+                    self.active_karaoke_override_track = Some(track.id.clone());
+                    self.services.audio.send(AudioCommand::PlayFileAt {
+                        track_id: track.id.clone(),
+                        path: wav_path,
+                        total_len: wav_len,
+                        format_hint: Some("wav"),
+                        duration_secs: track.duration_secs,
+                        start_pos: cur_pos,
+                        start_paused,
+                        bypass_dsp: true,
+                    });
+                    self.karaoke_status = KaraokeRuntimeStatus::AiReady {
+                        track_id: track.id,
+                        backend,
+                    };
+                    cx.notify();
+                    return;
+                }
+
+                let using_preview = self.karaoke_settings.ai_preview_dsp;
+                if let Some(overridden_id) = self.active_karaoke_override_track.take()
+                    && overridden_id == track.id
+                {
+                    self.swap_to_original_track_at(&track, cur_pos, start_paused, cx);
+                }
+                self.services.audio.set_karaoke_dsp_bypass(!using_preview);
+                self.karaoke_status = KaraokeRuntimeStatus::AiSeparating {
+                    progress: 0.0,
+                    using_preview,
+                    backend: "Preparing audio...".to_string(),
+                };
+                cx.notify();
+
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.karaoke_cancel = Some(cancel.clone());
+
+                let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<(f32, String)>();
+                let (done_tx, done_rx) =
+                    tokio::sync::oneshot::channel::<Result<(std::path::PathBuf, u64, String), String>>();
+
+                let rt = self.services.runtime.clone();
+                let ytm = self.services.ytm.clone();
+                let audio = self.services.audio.clone();
+                let sep = self.services.stem_separator.clone();
+                let tid = track.id.clone();
+                let rt_dl = rt.clone();
+
+                rt.spawn(async move {
+                    let cached = if let Some(entry) = audio.get_cached(&tid) {
+                        Ok(entry)
+                    } else {
+                        match ytm.resolve_audio_stream(&tid).await {
+                            Ok(resolved) => audio.ensure_cached_file(rt_dl, tid.clone(), resolved).await.map_err(|e| e.to_string()),
+                            Err(err) => Err(err.to_string()),
+                        }
+                    };
+                    let res = match cached {
+                        Ok(entry) => {
+                            let cancel_blk = cancel.clone();
+                            let tid_blk = tid.clone();
+                            tokio::task::spawn_blocking(move || {
+                                sep.separate_file_to_wav(
+                                    &tid_blk,
+                                    &entry.path,
+                                    entry.total_len,
+                                    entry.format_hint,
+                                    &cancel_blk,
+                                    |p, b| {
+                                        let _ = prog_tx.send((p, b.to_string()));
+                                    },
+                                )
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))
+                        }
+                        Err(err) => Err(err),
+                    };
+                    let _ = done_tx.send(res);
+                });
+
+                let track_id_cb = track.id.clone();
+                let track_dur = track.duration_secs;
+                cx.spawn(async move |this, cx| {
+                    let mut last_pct: i32 = -1;
+                    while let Some((p, backend)) = prog_rx.recv().await {
+                        let pct = (p * 100.0).round() as i32;
+                        if pct == last_pct {
+                            continue;
+                        }
+                        last_pct = pct;
+                        let keep = this
+                            .update(cx, |state, cx| {
+                                if state.karaoke_seq != seq
+                                    || state.current_track().is_none_or(|t| t.id != track_id_cb)
+                                {
+                                    return false;
+                                }
+                                state.karaoke_status = KaraokeRuntimeStatus::AiSeparating {
+                                    progress: p,
+                                    using_preview,
+                                    backend,
+                                };
+                                cx.notify();
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep {
+                            break;
+                        }
+                    }
+
+                    if let Ok(res) = done_rx.await {
+                        let _ = this.update(cx, |state, cx| {
+                            if state.karaoke_seq != seq
+                                || state.current_track().is_none_or(|t| t.id != track_id_cb)
+                            {
+                                return;
+                            }
+                            match res {
+                                Ok((wav_path, wav_len, backend)) => {
+                                    let latest_pos =
+                                        Duration::from_millis(state.effective_position_ms());
+                                    let latest_paused = !state.is_playing;
+                                    state.active_karaoke_override_track = Some(track_id_cb.clone());
+                                    state.services.audio.send(AudioCommand::PlayFileAt {
+                                        track_id: track_id_cb.clone(),
+                                        path: wav_path,
+                                        total_len: wav_len,
+                                        format_hint: Some("wav"),
+                                        duration_secs: track_dur,
+                                        start_pos: latest_pos,
+                                        start_paused: latest_paused,
+                                        bypass_dsp: true,
+                                    });
+                                    state.karaoke_status = KaraokeRuntimeStatus::AiReady {
+                                        track_id: track_id_cb,
+                                        backend: backend.clone(),
+                                    };
+                                    state.show_toast(
+                                        format!("AI instrumental ready ({backend})"),
+                                        cx,
+                                    );
+                                }
+                                Err(err) if err == "Cancelled" => {}
+                                Err(err) => {
+                                    state.services.audio.set_karaoke_dsp_bypass(false);
+                                    state.karaoke_status = KaraokeRuntimeStatus::Error(err.clone());
+                                    state.show_toast(format!("AI separation failed: {err}"), cx);
+                                }
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub fn download_ai_karaoke_model(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.karaoke_status,
+            KaraokeRuntimeStatus::AiDownloadingModel { .. }
+        ) {
+            return;
+        }
+        self.karaoke_status = KaraokeRuntimeStatus::AiDownloadingModel { progress: 0.0 };
+        cx.notify();
+
+        let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<f32>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let sep = self.services.stem_separator.clone();
+
+        self.services.runtime.spawn(async move {
+            let res = sep
+                .download_model(|p| {
+                    let _ = prog_tx.send(p);
+                })
+                .await
+                .map(|_| ());
+            let _ = done_tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Some(p) = prog_rx.recv().await {
+                let keep = this
+                    .update(cx, |state, cx| {
+                        state.karaoke_status =
+                            KaraokeRuntimeStatus::AiDownloadingModel { progress: p };
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !keep {
+                    break;
+                }
+            }
+            if let Ok(res) = done_rx.await {
+                let _ = this.update(cx, |state, cx| match res {
+                    Ok(()) => {
+                        state.show_toast("AI MDX-Net model downloaded", cx);
+                        if state.karaoke_settings.enabled
+                            && state.karaoke_settings.method == KaraokeMethod::AiStemSeparation
+                        {
+                            state.sync_karaoke_pipeline(cx);
+                        } else {
+                            state.karaoke_status = KaraokeRuntimeStatus::Off;
+                            cx.notify();
+                        }
+                    }
+                    Err(err) => {
+                        state.karaoke_status = KaraokeRuntimeStatus::Error(err.clone());
+                        state.show_toast(format!("Model download failed: {err}"), cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn delete_ai_karaoke_model(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self.services.stem_separator.delete_model() {
+            self.show_toast(format!("Failed to delete model: {err}"), cx);
+            return;
+        }
+        if self.karaoke_settings.enabled
+            && self.karaoke_settings.method == KaraokeMethod::AiStemSeparation
+        {
+            self.sync_karaoke_pipeline(cx);
+        } else {
+            cx.notify();
+        }
+        self.show_toast("Deleted AI karaoke model", cx);
+    }
+
+    pub fn clear_ai_stem_cache(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self.services.stem_separator.clear_stem_cache() {
+            self.show_toast(format!("Failed to clear stem cache: {err}"), cx);
+            return;
+        }
+        self.show_toast("Cleared cached AI instrumentals", cx);
+    }
+
     pub fn reset_shader_settings(&mut self, cx: &mut Context<Self>) {
         self.shader_settings = ShaderSettings::default();
         self.lyrics_settings = LyricsSettings::default();
         self.motion_settings = MotionSettings::default();
+        self.karaoke_settings = KaraokeSettings::default();
         self.crossfade_enabled = false;
         self.crossfade_intensity = 0.50;
         let _ = self.services.store.set_setting("crossfade_enabled", "0");
@@ -1528,6 +2336,8 @@ impl EchoState {
             enabled: false,
             intensity: 0.50,
         });
+        self.services.audio.set_karaoke(self.karaoke_settings);
+        self.sync_karaoke_pipeline(cx);
         if let Ok(json) = serde_json::to_string(&self.shader_settings) {
             let _ = self.services.store.set_setting("shader_settings", &json);
         }
@@ -1536,6 +2346,9 @@ impl EchoState {
         }
         if let Ok(json) = serde_json::to_string(&self.motion_settings) {
             let _ = self.services.store.set_setting("motion_settings", &json);
+        }
+        if let Ok(json) = serde_json::to_string(&self.karaoke_settings) {
+            let _ = self.services.store.set_setting("karaoke_settings", &json);
         }
         self.shader_transition_gen = self.shader_transition_gen.wrapping_add(1);
         self.schedule_shader_rebuild(cx);
@@ -1550,6 +2363,7 @@ impl EchoState {
             lyrics_settings: self.lyrics_settings.clone(),
             shader_settings: self.shader_settings,
             motion_settings: self.motion_settings,
+            karaoke_settings: self.karaoke_settings,
             crossfade_enabled: self.crossfade_enabled,
             crossfade_intensity: self.crossfade_intensity,
         };
@@ -1564,9 +2378,11 @@ impl EchoState {
         let scale = parsed.ui_scale.clamp(0.55, 1.35);
         self.ui_scale = scale;
         self.lyrics_settings = parsed.lyrics_settings;
+        self.lyrics_settings.normalize_sources();
         self.shader_settings = parsed.shader_settings;
         self.motion_settings = parsed.motion_settings;
         self.motion_settings.fluidness = self.motion_settings.fluidness.clamp(0.0, 1.5);
+        self.karaoke_settings = parsed.karaoke_settings.clamped();
         self.crossfade_enabled = parsed.crossfade_enabled;
         self.crossfade_intensity = parsed.crossfade_intensity.clamp(0.10, 1.00);
         let _ = self.services.store.set_setting("ui_scale", &format!("{scale:.2}"));
@@ -1582,6 +2398,8 @@ impl EchoState {
             enabled: self.crossfade_enabled,
             intensity: self.crossfade_intensity,
         });
+        self.services.audio.set_karaoke(self.karaoke_settings);
+        self.sync_karaoke_pipeline(cx);
         if let Ok(json) = serde_json::to_string(&self.lyrics_settings) {
             let _ = self.services.store.set_setting("lyrics_settings", &json);
         }
@@ -1590,6 +2408,9 @@ impl EchoState {
         }
         if let Ok(json) = serde_json::to_string(&self.motion_settings) {
             let _ = self.services.store.set_setting("motion_settings", &json);
+        }
+        if let Ok(json) = serde_json::to_string(&self.karaoke_settings) {
+            let _ = self.services.store.set_setting("karaoke_settings", &json);
         }
         self.shader_transition_gen = self.shader_transition_gen.wrapping_add(1);
         self.schedule_shader_rebuild(cx);
@@ -1718,9 +2539,254 @@ impl EchoState {
         cx.notify();
     }
 
+    pub fn create_custom_playlist(
+        &mut self,
+        name: String,
+        cover_url: Option<String>,
+        initial_track: Option<Track>,
+        cx: &mut Context<Self>,
+    ) -> CustomPlaylist {
+        let clean_name = {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                format!("Playlist #{}", self.custom_playlists.len() + 1)
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let clean_cover = cover_url
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let id = format!("local-pl-{nanos:x}");
+        let tracks = initial_track.into_iter().collect::<Vec<_>>();
+        let playlist = CustomPlaylist {
+            id,
+            name: clean_name.clone(),
+            cover_url: clean_cover.clone(),
+            tracks,
+            created_at: now,
+            updated_at: now,
+        };
+        if let Some(url) = &clean_cover {
+            self.ensure_image(url, 320, cx);
+        }
+        self.custom_playlists.insert(0, playlist.clone());
+        let _ = self.services.store.save_custom_playlist(&playlist);
+        self.show_toast(format!("Created playlist \"{clean_name}\""), cx);
+        cx.notify();
+        playlist
+    }
+
+    pub fn update_custom_playlist(
+        &mut self,
+        id: &str,
+        name: String,
+        cover_url: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let clean_cover = cover_url
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let Some(pos) = self.custom_playlists.iter().position(|p| p.id == id) else {
+            return;
+        };
+        let clean_name = {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                self.custom_playlists[pos].name.clone()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let updated = {
+            let pl = &mut self.custom_playlists[pos];
+            pl.name = clean_name.clone();
+            pl.cover_url = clean_cover.clone();
+            pl.updated_at = now;
+            pl.clone()
+        };
+        if let Some(url) = &clean_cover {
+            self.ensure_image(url, 320, cx);
+        }
+        let _ = self.services.store.save_custom_playlist(&updated);
+        if let Route::CollectionDetail(ref mut alb) = self.route
+            && alb.id == id
+        {
+            *alb = updated.to_album_item();
+        }
+        self.show_toast(format!("Updated \"{clean_name}\""), cx);
+        cx.notify();
+    }
+
+    pub fn delete_custom_playlist(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(pos) = self.custom_playlists.iter().position(|p| p.id == id) else {
+            return;
+        };
+        let removed = self.custom_playlists.remove(pos);
+        let _ = self.services.store.delete_custom_playlist(id);
+        if let Route::CollectionDetail(ref alb) = self.route
+            && alb.id == id
+        {
+            let back = self.previous_dashboard_route.clone();
+            self.set_route(back, cx);
+        }
+        self.show_toast(format!("Deleted \"{}\"", removed.name), cx);
+        cx.notify();
+    }
+
+    pub fn add_track_to_custom_playlist(
+        &mut self,
+        playlist_id: &str,
+        track: Track,
+        cx: &mut Context<Self>,
+    ) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let Some(pos) = self.custom_playlists.iter().position(|p| p.id == playlist_id) else {
+            return;
+        };
+        let track_title = track.title.clone();
+        let pl_name = self.custom_playlists[pos].name.clone();
+        if self.custom_playlists[pos]
+            .tracks
+            .iter()
+            .any(|t| t.id == track.id)
+        {
+            self.show_toast(format!("\"{track_title}\" is already in \"{pl_name}\""), cx);
+            return;
+        }
+        let updated = {
+            let pl = &mut self.custom_playlists[pos];
+            pl.tracks.push(track);
+            pl.updated_at = now;
+            pl.clone()
+        };
+        let _ = self.services.store.save_custom_playlist(&updated);
+        if let Route::CollectionDetail(ref mut alb) = self.route
+            && alb.id == playlist_id
+        {
+            *alb = updated.to_album_item();
+            self.collection_tracks = LoadState::Loaded(updated.tracks.clone());
+        }
+        self.show_toast(format!("Added \"{track_title}\" to \"{pl_name}\""), cx);
+        cx.notify();
+    }
+
+    pub fn remove_track_from_custom_playlist(
+        &mut self,
+        playlist_id: &str,
+        track_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let Some(pos) = self.custom_playlists.iter().position(|p| p.id == playlist_id) else {
+            return;
+        };
+        let updated = {
+            let pl = &mut self.custom_playlists[pos];
+            pl.tracks.retain(|t| t.id != track_id);
+            pl.updated_at = now;
+            pl.clone()
+        };
+        let _ = self.services.store.save_custom_playlist(&updated);
+        if let Route::CollectionDetail(ref mut alb) = self.route
+            && alb.id == playlist_id
+        {
+            *alb = updated.to_album_item();
+            self.collection_tracks = LoadState::Loaded(updated.tracks.clone());
+        }
+        cx.notify();
+    }
+
+    pub fn play_custom_playlist(
+        &mut self,
+        playlist_id: &str,
+        start_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pl) = self
+            .custom_playlists
+            .iter()
+            .find(|p| p.id == playlist_id)
+            .cloned()
+        else {
+            return;
+        };
+        if pl.tracks.is_empty() {
+            self.show_toast(format!("\"{}\" has no songs yet", pl.name), cx);
+            return;
+        }
+        self.play_playlist_tracks_at(pl.tracks, start_index, cx);
+    }
+
+    pub fn request_create_playlist(
+        &mut self,
+        initial_track: Option<Track>,
+        cx: &mut Context<Self>,
+    ) {
+        self.playlist_modal_request = Some(PlaylistModalRequest::Create { initial_track });
+        cx.notify();
+    }
+
+    pub fn request_edit_playlist(&mut self, playlist_id: &str, cx: &mut Context<Self>) {
+        if let Some(pl) = self.custom_playlists.iter().find(|p| p.id == playlist_id) {
+            self.playlist_modal_request = Some(PlaylistModalRequest::Edit {
+                playlist_id: pl.id.clone(),
+                name: pl.name.clone(),
+                cover_url: pl.cover_url.clone(),
+            });
+            cx.notify();
+        }
+    }
+
     pub fn retry_lyrics(&mut self, cx: &mut Context<Self>) {
         if let Some(track) = self.current_track().cloned() {
-            self.fetch_lyrics_for_track(&track, true, cx);
+            self.fetch_lyrics_for_track_with_options(
+                &track,
+                LyricsFetchOptions {
+                    force_refresh: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+        }
+    }
+
+    pub fn fetch_lyrics_custom(
+        &mut self,
+        target_source: Option<LyricsSource>,
+        custom_title: Option<String>,
+        custom_artist: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(track) = self.current_track().cloned() {
+            self.fetch_lyrics_for_track_with_options(
+                &track,
+                LyricsFetchOptions {
+                    force_refresh: true,
+                    target_source,
+                    custom_title: custom_title.filter(|s| !s.trim().is_empty()),
+                    custom_artist: custom_artist.filter(|s| !s.trim().is_empty()),
+                },
+                cx,
+            );
         }
     }
 
@@ -1767,6 +2833,16 @@ impl EchoState {
     ) {
         self.active_playback_seq = self.active_playback_seq.wrapping_add(1);
         let seq = self.active_playback_seq;
+        self.active_karaoke_override_track = None;
+        self.karaoke_seq = self.karaoke_seq.wrapping_add(1);
+        if let Some(cancel) = self.karaoke_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.services.audio.set_karaoke_dsp_bypass(false);
+
+        if !crossfade_in {
+            self.services.audio.send(AudioCommand::Stop);
+        }
 
         self.error_banner = None;
         self.is_buffering = !crossfade_in;
@@ -1841,46 +2917,73 @@ impl EchoState {
             );
         }
 
-        self.spawn_tokio(
-            rt,
-            async move { ytm.resolve_audio_stream(&track_id).await },
-            cx,
-            move |state, res, cx| {
-                if state.active_playback_seq != seq {
-                    return;
-                }
-                match res {
-                    Ok(resolved) => {
-                        if let Some(year) = resolved.release_year
-                            && let Some(idx) = state.queue.current_index
-                            && let Some(active) = state.queue.tracks.get_mut(idx)
-                            && active.id == track.id
-                            && active.year.is_none()
-                        {
-                            active.year = Some(year);
+        if let Some(cached) = self.services.audio.get_cached(&track.id) {
+            if let Some(year) = cached.release_year
+                && let Some(idx) = self.queue.current_index
+                && let Some(active) = self.queue.tracks.get_mut(idx)
+                && active.id == track.id
+                && active.year.is_none()
+            {
+                active.year = Some(year);
+            }
+            self.services.audio.send(AudioCommand::PlayFile {
+                track_id: track.id.clone(),
+                path: cached.path,
+                total_len: cached.total_len,
+                format_hint: cached.format_hint,
+                duration_secs,
+                crossfade_in,
+            });
+        } else {
+            let rt_dl = rt.clone();
+            self.spawn_tokio(
+                rt,
+                async move { ytm.resolve_audio_stream(&track_id).await },
+                cx,
+                move |state, res, cx| {
+                    if state.active_playback_seq != seq {
+                        return;
+                    }
+                    match res {
+                        Ok(resolved) => {
+                            if let Some(year) = resolved.release_year.clone()
+                                && let Some(idx) = state.queue.current_index
+                                && let Some(active) = state.queue.tracks.get_mut(idx)
+                                && active.id == track.id
+                                && active.year.is_none()
+                            {
+                                active.year = Some(year);
+                                cx.notify();
+                            }
+                            if state.services.audio.try_mark_prefetch_inflight(&track.id) {
+                                state.services.audio.download_and_cache(
+                                    rt_dl.clone(),
+                                    track.id.clone(),
+                                    resolved.clone(),
+                                );
+                            }
+                            state.services.audio.send(AudioCommand::PlayUrl {
+                                track_id: track.id.clone(),
+                                url: resolved.url,
+                                user_agent: resolved.user_agent,
+                                content_length: resolved.content_length,
+                                format_hint: resolved.format_hint,
+                                duration_secs,
+                                crossfade_in,
+                            });
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            tracing::error!("stream resolution error: {msg}");
+                            state.is_buffering = false;
+                            state.is_playing = false;
+                            state.error_banner = Some(msg);
                             cx.notify();
                         }
-                        state.services.audio.send(AudioCommand::PlayUrl {
-                            track_id: track.id.clone(),
-                            url: resolved.url,
-                            user_agent: resolved.user_agent,
-                            content_length: resolved.content_length,
-                            format_hint: resolved.format_hint,
-                            duration_secs,
-                            crossfade_in,
-                        });
                     }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        tracing::error!("stream resolution error: {msg}");
-                        state.is_buffering = false;
-                        state.is_playing = false;
-                        state.error_banner = Some(msg);
-                        cx.notify();
-                    }
-                }
-            },
-        );
+                },
+            );
+        }
 
         if let Some(thumb) = thumb_url {
             self.load_active_cover_and_palette(&thumb, seq, cx);
@@ -1890,6 +2993,53 @@ impl EchoState {
 
         if fetch_up_next {
             self.fetch_and_append_up_next(vid_for_next, seq, cx);
+        }
+        self.prefetch_queue_audio();
+        if self.karaoke_settings.enabled {
+            self.sync_karaoke_pipeline(cx);
+        }
+    }
+
+    fn prefetch_queue_audio(&self) {
+        let Some(cur_idx) = self.queue.current_index else {
+            return;
+        };
+        let len = self.queue.tracks.len();
+        if len == 0 {
+            return;
+        }
+        let mut target_ids: Vec<String> = Vec::with_capacity(5);
+        let steps = if self.repeat_mode == RepeatMode::All {
+            len.min(5)
+        } else {
+            (len - cur_idx).min(5)
+        };
+        for offset in 0..steps {
+            let idx = (cur_idx + offset) % len;
+            let id = &self.queue.tracks[idx].id;
+            if !target_ids.iter().any(|existing| existing == id) {
+                target_ids.push(id.clone());
+            }
+        }
+        self.services.audio.set_pinned(target_ids.clone());
+
+        for tid in target_ids.into_iter().skip(1) {
+            if !self.services.audio.try_mark_prefetch_inflight(&tid) {
+                continue;
+            }
+            let ytm = self.services.ytm.clone();
+            let audio = self.services.audio.clone();
+            let rt = self.services.runtime.clone();
+            self.services.runtime.spawn(async move {
+                match ytm.resolve_audio_stream(&tid).await {
+                    Ok(resolved) => {
+                        audio.download_and_cache(rt, tid, resolved);
+                    }
+                    Err(_) => {
+                        audio.clear_prefetch_inflight(&tid);
+                    }
+                }
+            });
         }
     }
 
@@ -1906,6 +3056,7 @@ impl EchoState {
                 {
                     state.queue.append_up_next(related);
                     state.prefetch_queue_images(cx);
+                    state.prefetch_queue_audio();
                     cx.notify();
                 }
             },
@@ -1960,8 +3111,26 @@ impl EchoState {
     }
 
     fn fetch_lyrics_for_track(&mut self, track: &Track, force: bool, cx: &mut Context<Self>) {
+        self.lyrics_lookup_attempts.clear();
+        self.fetch_lyrics_for_track_with_options(
+            track,
+            LyricsFetchOptions {
+                force_refresh: force,
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
+    fn fetch_lyrics_for_track_with_options(
+        &mut self,
+        track: &Track,
+        options: LyricsFetchOptions,
+        cx: &mut Context<Self>,
+    ) {
         self.lyrics_seq = self.lyrics_seq.wrapping_add(1);
         let seq = self.lyrics_seq;
+        let is_targeted = options.target_source.is_some();
         self.lyrics = LoadState::Loading;
         cx.notify();
 
@@ -1976,11 +3145,18 @@ impl EchoState {
         self.spawn_tokio(
             rt,
             async move {
-                let fetched = lyrics
-                    .fetch_lyrics(&vid, &title, &artist, duration_secs, &cfg.source_order, force)
+                let mut outcome = lyrics
+                    .fetch_lyrics_with_options(
+                        &vid,
+                        &title,
+                        &artist,
+                        duration_secs,
+                        &cfg.source_order,
+                        options,
+                    )
                     .await?;
-                let result = match fetched {
-                    Some(data) if cfg.translate_lyrics || cfg.romanize_lyrics => Some(
+                if let Some(data) = outcome.data.take() {
+                    let enhanced = if cfg.translate_lyrics || cfg.romanize_lyrics {
                         lyrics
                             .enhance_lyrics(
                                 data,
@@ -1988,22 +3164,45 @@ impl EchoState {
                                 cfg.translate_lyrics,
                                 cfg.romanize_lyrics,
                             )
-                            .await,
-                    ),
-                    other => other,
-                };
-                Ok::<Option<LyricsData>, crate::error::LyricsError>(result)
+                            .await
+                    } else {
+                        data
+                    };
+                    outcome.data = Some(enhanced);
+                }
+                Ok::<LyricsFetchOutcome, crate::error::LyricsError>(outcome)
             },
             cx,
             move |state, res, cx| {
                 if state.lyrics_seq != seq {
                     return;
                 }
-                state.lyrics = match res {
-                    Ok(Some(data)) => LoadState::Loaded(data),
-                    Ok(None) => LoadState::Idle,
-                    Err(err) => LoadState::Error(err.to_string()),
-                };
+                match res {
+                    Ok(outcome) => {
+                        if is_targeted {
+                            for (src, status) in outcome.attempts {
+                                if let Some(existing) = state
+                                    .lyrics_lookup_attempts
+                                    .iter_mut()
+                                    .find(|(s, _)| *s == src)
+                                {
+                                    existing.1 = status;
+                                } else {
+                                    state.lyrics_lookup_attempts.push((src, status));
+                                }
+                            }
+                        } else {
+                            state.lyrics_lookup_attempts = outcome.attempts;
+                        }
+                        state.lyrics = match outcome.data {
+                            Some(data) => LoadState::Loaded(data),
+                            None => LoadState::Idle,
+                        };
+                    }
+                    Err(err) => {
+                        state.lyrics = LoadState::Error(err.to_string());
+                    }
+                }
                 cx.notify();
             },
         );
@@ -2018,15 +3217,7 @@ impl EchoState {
             self.lyrics_tick_task = None;
             return;
         }
-        let interval = if matches!(self.route, Route::Expanded(ExpandedTab::Lyrics)) {
-            if self.lyrics_settings.stylized_animations || self.lyrics_settings.letter_wave {
-                Duration::from_millis(25)
-            } else {
-                Duration::from_millis(50)
-            }
-        } else {
-            Duration::from_millis(250)
-        };
+        let interval = Duration::from_millis(250);
         self.lyrics_tick_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(interval).await;
@@ -2132,6 +3323,11 @@ impl EchoState {
     }
 
     fn prefetch_home_images(&self, cx: &mut Context<Self>) {
+        for pl in &self.custom_playlists {
+            if let Some(url) = pl.to_album_item().thumbnail_url {
+                self.ensure_image(&url, 320, cx);
+            }
+        }
         if let LoadState::Loaded(tracks) = &self.home_picks {
             for t in tracks {
                 if let Some(url) = &t.thumbnail_url {
@@ -2166,6 +3362,11 @@ impl EchoState {
     }
 
     fn prefetch_saved_images(&self, cx: &mut Context<Self>) {
+        for pl in &self.custom_playlists {
+            if let Some(url) = pl.to_album_item().thumbnail_url {
+                self.ensure_image(&url, 320, cx);
+            }
+        }
         for t in &self.saved_tracks {
             if let Some(url) = &t.thumbnail_url {
                 self.ensure_image(url, 320, cx);
@@ -2364,5 +3565,37 @@ mod tests {
             q.next_with_mode(true, RepeatMode::Off).map(|t| t.id),
             Some("b".to_string())
         );
+    }
+
+    #[test]
+    fn queue_shuffle_and_prev_history() {
+        let mut q = QueueState::default();
+        let tracks: Vec<Track> = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(sample_track)
+            .collect();
+        q.play_list(tracks, 2); // start at "c"
+        assert_eq!(q.current_track().map(|t| t.id.as_str()), Some("c"));
+
+        q.set_shuffled(true);
+        // Current track "c" stays active at index 0.
+        assert_eq!(q.current_index, Some(0));
+        assert_eq!(q.current_track().map(|t| t.id.as_str()), Some("c"));
+        assert_eq!(q.tracks.len(), 5);
+
+        let next1 = q.next_with_mode(true, RepeatMode::Off).expect("next1");
+        let next2 = q.next_with_mode(true, RepeatMode::Off).expect("next2");
+        assert_ne!(next1.id, "c");
+        assert_ne!(next2.id, next1.id);
+
+        // Previous must return to next1, then to "c".
+        assert_eq!(q.prev().map(|t| t.id), Some(next1.id));
+        assert_eq!(q.prev().map(|t| t.id), Some("c".to_string()));
+
+        // Unshuffling restores original order and keeps "c" selected.
+        q.set_shuffled(false);
+        let ids: Vec<&str> = q.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b", "c", "d", "e"]);
+        assert_eq!(q.current_track().map(|t| t.id.as_str()), Some("c"));
     }
 }

@@ -19,12 +19,14 @@ use crate::actions::{
     ToggleMute, TogglePlayPause, VolumeDown, VolumeUp,
 };
 use crate::models::{
-    AmbientPalette, ExpandedTab, LoadState, LyricsAlign, LyricsTheme, MotionSettings, Route,
-    SettingsTab, ShaderSettings,
+    AmbientPalette, ExpandedTab, KaraokeDspFallback, KaraokeMethod, KaraokeRuntimeStatus,
+    KaraokeSettings, LoadState, LyricsAlign, LyricsTheme, MotionSettings, PlaylistModalRequest,
+    Route, SettingsTab, ShaderSettings, Track,
 };
 use crate::state::{EchoState, TOAST_DURATION_MS};
 use crate::ui::carousel::{
     CardHoverState, ContextMenuItem, ContextMenuRequest, HoverCardFn, OpenContextMenuFn,
+    append_playlist_menu_items,
 };
 use crate::ui::dashboard::{DashboardScrollHandles, render_dashboard};
 use crate::ui::expanded::{ExpandedScrollHandles, render_expanded};
@@ -71,9 +73,18 @@ pub struct SliderDragState {
     bounds: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
 }
 
+pub struct PlaylistModalState {
+    pub editing_id: Option<String>,
+    pub initial_track: Option<Track>,
+    pub name_input: Entity<SearchInput>,
+    pub cover_url: Option<String>,
+}
+
 pub struct EchoApp {
     pub state: Entity<EchoState>,
     pub search_input: Entity<SearchInput>,
+    pub lyrics_title_input: Entity<SearchInput>,
+    pub lyrics_artist_input: Entity<SearchInput>,
     pub focus_handle: FocusHandle,
     pub dashboard_scrolls: DashboardScrollHandles,
     pub expanded_scrolls: ExpandedScrollHandles,
@@ -84,6 +95,7 @@ pub struct EchoApp {
     pub last_error_banner: Option<String>,
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
+    pub playlist_modal: Option<PlaylistModalState>,
     pub slider_drag: SliderDragState,
     pub live_search_dismissed: bool,
     pub active_menu: Option<ActiveContextMenu>,
@@ -98,6 +110,7 @@ pub struct EchoApp {
     closing_toast: Option<String>,
     toast_anim_gen: u64,
     last_os_fullscreen: bool,
+    last_lyrics_prefill_track_id: Option<String>,
     marquee_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -115,6 +128,48 @@ impl EchoApp {
             self.closing_menu = Some(menu);
             cx.notify();
         }
+    }
+
+    fn submit_playlist_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.playlist_modal.take() else {
+            return;
+        };
+        let name = modal.name_input.read(cx).value.clone();
+        let cover_url = modal.cover_url;
+        if let Some(id) = modal.editing_id {
+            self.state.update(cx, |s, cx| {
+                s.update_custom_playlist(&id, name, cover_url, cx);
+            });
+        } else {
+            self.state.update(cx, |s, cx| {
+                s.create_custom_playlist(name, cover_url, modal.initial_track, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn pick_playlist_cover(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Playlist Cover".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let path_str = path.to_string_lossy().into_owned();
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(modal) = app.playlist_modal.as_mut() {
+                        modal.cover_url = Some(path_str.clone());
+                    }
+                    app.state.update(cx, |s, cx| s.ensure_image(&path_str, 320, cx));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn toggle_volume_popover(&mut self, cx: &mut Context<Self>) {
@@ -225,6 +280,31 @@ impl EchoApp {
             input
         });
 
+        let lyrics_title_input = cx.new(|cx| {
+            let mut input = SearchInput::new(cx);
+            input.placeholder = "Song title...".into();
+            input.ui_scale = initial_scale;
+            input
+        });
+        let lyrics_artist_input = cx.new(|cx| {
+            let mut input = SearchInput::new(cx);
+            input.placeholder = "Artist...".into();
+            input.ui_scale = initial_scale;
+            input
+        });
+
+        let mut expanded_scrolls = ExpandedScrollHandles::new();
+        expanded_scrolls.lyrics_title_input = Some(lyrics_title_input.clone());
+        expanded_scrolls.lyrics_artist_input = Some(lyrics_artist_input.clone());
+        let view_karaoke_settings = view_weak.clone();
+        expanded_scrolls.on_open_karaoke_settings = Some(Rc::new(move |cx| {
+            let _ = view_karaoke_settings.update(cx, |this, cx| {
+                this.settings_tab = SettingsTab::Karaoke;
+                this.settings_open = true;
+                cx.notify();
+            });
+        }));
+
         let state_obs = state.clone();
         let sub_state = cx.observe(&state, |_, _, cx| cx.notify());
         let sub_window = cx.observe_window_activation(window, move |_, window, cx| {
@@ -235,9 +315,11 @@ impl EchoApp {
         Self {
             state,
             search_input,
+            lyrics_title_input,
+            lyrics_artist_input,
             focus_handle,
             dashboard_scrolls: DashboardScrollHandles::new(),
-            expanded_scrolls: ExpandedScrollHandles::new(),
+            expanded_scrolls,
             playback_bar: PlaybackBarState::new(),
             card_hover: CardHoverState::default(),
             copied_error: None,
@@ -245,6 +327,7 @@ impl EchoApp {
             last_error_banner: None,
             settings_open: false,
             settings_tab: SettingsTab::General,
+            playlist_modal: None,
             slider_drag: SliderDragState::default(),
             live_search_dismissed: false,
             active_menu: None,
@@ -259,6 +342,7 @@ impl EchoApp {
             closing_toast: None,
             toast_anim_gen: 0,
             last_os_fullscreen: false,
+            last_lyrics_prefill_track_id: None,
             marquee_task: None,
             _subscriptions: vec![sub_state, sub_window],
         }
@@ -324,6 +408,49 @@ impl Render for EchoApp {
             self.search_input.update(cx, |input, _| {
                 input.ui_scale = scale;
             });
+        }
+        if (self.lyrics_title_input.read(cx).ui_scale - scale).abs() > 0.001 {
+            self.lyrics_title_input.update(cx, |input, _| {
+                input.ui_scale = scale;
+            });
+        }
+        if (self.lyrics_artist_input.read(cx).ui_scale - scale).abs() > 0.001 {
+            self.lyrics_artist_input.update(cx, |input, _| {
+                input.ui_scale = scale;
+            });
+        }
+
+        let current_track_prefill = self
+            .state
+            .read(cx)
+            .current_track()
+            .map(|t| (t.id.clone(), t.title.clone(), t.artist.clone()));
+        let current_track_id_opt = current_track_prefill.as_ref().map(|(id, _, _)| id.clone());
+        if self.last_lyrics_prefill_track_id != current_track_id_opt {
+            self.last_lyrics_prefill_track_id = current_track_id_opt;
+            self.expanded_scrolls.lyrics_picker_open.set(false);
+            self.expanded_scrolls.karaoke_popover_open.set(false);
+            if let Some((_, raw_title, raw_artist)) = current_track_prefill {
+                let clean_t = raw_title
+                    .split('(')
+                    .next()
+                    .unwrap_or(&raw_title)
+                    .split('[')
+                    .next()
+                    .unwrap_or(&raw_title)
+                    .trim()
+                    .to_string();
+                let clean_a = raw_artist
+                    .split(',')
+                    .next()
+                    .unwrap_or(&raw_artist)
+                    .trim()
+                    .to_string();
+                self.lyrics_title_input
+                    .update(cx, |input, cx| input.set_text(clean_t, cx));
+                self.lyrics_artist_input
+                    .update(cx, |input, cx| input.set_text(clean_a, cx));
+            }
         }
 
         let want_marquee = self.playback_bar.marquee_needed.get() && !ambient_timer_active;
@@ -584,6 +711,47 @@ impl Render for EchoApp {
                 )
             });
 
+        if let Some(req) = self.state.update(cx, |s, _| s.playlist_modal_request.take()) {
+            let (editing_id, initial_track, initial_name, cover_url) = match req {
+                PlaylistModalRequest::Create { initial_track } => {
+                    (None, initial_track, String::new(), None)
+                }
+                PlaylistModalRequest::Edit {
+                    playlist_id,
+                    name,
+                    cover_url,
+                } => (Some(playlist_id), None, name, cover_url),
+            };
+            if let Some(url) = &cover_url {
+                self.state.update(cx, |s, cx| s.ensure_image(url, 320, cx));
+            }
+            let view_for_submit = cx.entity().clone();
+            let view_for_escape = cx.entity().clone();
+            let name_input = cx.new(|cx| {
+                let mut input = SearchInput::new(cx);
+                input.placeholder = "Playlist name...".into();
+                input.ui_scale = scale;
+                input.set_text(initial_name, cx);
+                input.on_submit = Some(Rc::new(move |_, _, cx| {
+                    view_for_submit.update(cx, |app, cx| app.submit_playlist_modal(cx));
+                }));
+                input.on_escape = Some(Rc::new(move |_, cx| {
+                    view_for_escape.update(cx, |app, cx| {
+                        app.playlist_modal = None;
+                        cx.notify();
+                    });
+                }));
+                input
+            });
+            name_input.read(cx).focus(window);
+            self.playlist_modal = Some(PlaylistModalState {
+                editing_id,
+                initial_track,
+                name_input,
+                cover_url,
+            });
+        }
+
         let settings_t = motion::spring_initial(
             "settings-modal-open",
             0.0,
@@ -609,6 +777,20 @@ impl Render for EchoApp {
         } else {
             None
         };
+
+        let playlist_modal_overlay = self.playlist_modal.as_ref().map(|modal| {
+            render_playlist_modal(
+                &self.state,
+                &view_handle,
+                modal,
+                palette,
+                angle_deg,
+                scale,
+                vp_w,
+                vp_h,
+                cx,
+            )
+        });
 
         let toast_overlay = toast_message
             .as_ref()
@@ -1009,6 +1191,7 @@ impl Render for EchoApp {
             .when_some(live_search_overlay, |el, modal| el.child(modal))
             .when_some(context_menu_overlay, |el, menu| el.child(menu))
             .when_some(settings_overlay, |el, modal| el.child(modal))
+            .when_some(playlist_modal_overlay, |el, modal| el.child(modal))
             .when_some(error_details_overlay, |el, modal| el.child(modal))
             .map(|el| {
                 motion::schedule_if_active(window);
@@ -1682,6 +1865,7 @@ fn render_live_search_dropdown(
                                                     });
                                                 }),
                                             });
+                                            append_playlist_menu_items(&mut items, &state_menu, track, cx);
                                         }
                                         LiveHit::Album(album) => {
                                             let st_p = state_menu.clone();
@@ -2313,9 +2497,10 @@ fn settings_tab_index(tab: SettingsTab) -> usize {
         SettingsTab::Look => 1,
         SettingsTab::Motion => 2,
         SettingsTab::Audio => 3,
-        SettingsTab::Lyrics => 4,
-        SettingsTab::Display => 5,
-        SettingsTab::About => 6,
+        SettingsTab::Karaoke => 4,
+        SettingsTab::Lyrics => 5,
+        SettingsTab::Display => 6,
+        SettingsTab::About => 7,
     }
 }
 
@@ -2549,6 +2734,12 @@ fn render_settings_modal(
         lyrics_cfg,
         shader,
         motion_cfg,
+        karaoke_cfg,
+        karaoke_status,
+        ai_model_installed,
+        ai_model_bytes,
+        ai_stem_count,
+        ai_backend_label,
         crossfade_enabled,
         crossfade_intensity,
         current_track,
@@ -2567,6 +2758,12 @@ fn render_settings_modal(
             s.lyrics_settings.clone(),
             s.shader_settings,
             s.motion_settings,
+            s.karaoke_settings,
+            s.karaoke_status.clone(),
+            s.services.stem_separator.is_model_installed(),
+            s.services.stem_separator.model_size_bytes(),
+            s.services.stem_separator.cached_stem_count(),
+            s.services.stem_separator.active_backend_label(),
             s.crossfade_enabled,
             s.crossfade_intensity,
             cur,
@@ -3088,6 +3285,17 @@ fn render_settings_modal(
                 ))
             })
             .into_any_element(),
+        SettingsTab::Karaoke => render_settings_karaoke_tab(
+            state_entity,
+            karaoke_cfg,
+            &karaoke_status,
+            ai_model_installed,
+            ai_model_bytes,
+            ai_stem_count,
+            &ai_backend_label,
+            slider_drag,
+            scale,
+        ),
         SettingsTab::Lyrics => render_settings_lyrics_tab(state_entity, lyrics_cfg, scale),
         SettingsTab::Display => div()
             .flex()
@@ -3329,8 +3537,8 @@ fn render_settings_modal(
                                         .absolute()
                                         .top_0()
                                         .bottom_0()
-                                        .left(relative(pill_pos / 7.0))
-                                        .w(relative(1.0 / 7.0))
+                                        .left(relative(pill_pos / 8.0))
+                                        .w(relative(1.0 / 8.0))
                                         .rounded(s(8.0, scale))
                                         .bg(theme::active_pill()),
                                 )
@@ -3340,6 +3548,7 @@ fn render_settings_modal(
                                         (SettingsTab::Look, "Look"),
                                         (SettingsTab::Motion, "Motion"),
                                         (SettingsTab::Audio, "Audio"),
+                                        (SettingsTab::Karaoke, "Karaoke"),
                                         (SettingsTab::Lyrics, "Lyrics"),
                                         (SettingsTab::Display, "Display"),
                                         (SettingsTab::About, "About"),
@@ -3876,6 +4085,52 @@ fn render_settings_lyrics_tab(
                                     div()
                                         .text_size(s(13.0, scale))
                                         .text_color(theme::text_secondary())
+                                        .child("Bounce Level"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap(s(6.0, scale))
+                                        .children(
+                                            [
+                                                ("Off", 0.0f32),
+                                                ("Subtle", 0.5f32),
+                                                ("Normal", 1.0f32),
+                                                ("Strong", 1.75f32),
+                                                ("Max", 2.5f32),
+                                            ]
+                                            .into_iter()
+                                            .map(|(label, level)| {
+                                                let st = state_entity.clone();
+                                                settings_pill(
+                                                    format!("lyrics-bounce-{label}"),
+                                                    label,
+                                                    (cfg.bounce_level - level).abs() < 0.15,
+                                                    scale,
+                                                    move |cx| {
+                                                        st.update(cx, |s, cx| {
+                                                            s.update_lyrics_settings(
+                                                                |c| c.bounce_level = level,
+                                                                cx,
+                                                            )
+                                                        });
+                                                    },
+                                                )
+                                            }),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(s(13.0, scale))
+                                        .text_color(theme::text_secondary())
                                         .child("Word-by-Word Highlight"),
                                 )
                                 .child(settings_pill(
@@ -4096,6 +4351,8 @@ fn render_settings_lyrics_tab(
                                 crate::models::LyricsSource::BetterLyricsUnison => "src-en-unison",
                                 crate::models::LyricsSource::BetterLyricsApi => "src-en-api",
                                 crate::models::LyricsSource::Lrclib => "src-en-lrclib",
+                                crate::models::LyricsSource::YouTubeMusic => "src-en-ytm",
+                                crate::models::LyricsSource::NetEase => "src-en-netease",
                             },
                             enabled,
                             scale,
@@ -4180,6 +4437,919 @@ fn render_settings_lyrics_tab(
                         }),
                 )
         }))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_settings_karaoke_tab(
+    state_entity: &Entity<EchoState>,
+    karaoke_cfg: KaraokeSettings,
+    karaoke_status: &KaraokeRuntimeStatus,
+    ai_model_installed: bool,
+    ai_model_bytes: Option<u64>,
+    ai_stem_count: usize,
+    ai_backend_label: &str,
+    slider_drag: &SliderDragState,
+    scale: f32,
+) -> AnyElement {
+    let status_text = match karaoke_status {
+        KaraokeRuntimeStatus::Off => "Karaoke vocal removal is off.".to_string(),
+        KaraokeRuntimeStatus::DspActive(m) => {
+            format!("Live DSP active: {}", m.display_name())
+        }
+        KaraokeRuntimeStatus::SearchingYtm => {
+            "Searching YouTube Music for a duration-matched instrumental...".to_string()
+        }
+        KaraokeRuntimeStatus::YtmMatched { matched, .. } => {
+            format!(
+                "Playing YTM instrumental: {} ({})",
+                matched.title,
+                crate::models::format_duration(matched.duration_secs)
+            )
+        }
+        KaraokeRuntimeStatus::YtmFallbackDsp { reason, .. } => {
+            format!("YTM Fallback: {reason}")
+        }
+        KaraokeRuntimeStatus::AiModelMissing => {
+            "AI MDX-Net model + DirectML runtime not downloaded yet.".to_string()
+        }
+        KaraokeRuntimeStatus::AiDownloadingModel { progress } => {
+            format!(
+                "Downloading AI runtime & MDX-Net model... {}%",
+                (progress.clamp(0.0, 1.0) * 100.0).round() as u32
+            )
+        }
+        KaraokeRuntimeStatus::AiSeparating {
+            progress,
+            using_preview,
+            backend,
+        } => {
+            let preview_note = if *using_preview {
+                " • DSP preview playing"
+            } else {
+                ""
+            };
+            format!(
+                "Separating vocals ({backend}): {}%{preview_note}",
+                (progress.clamp(0.0, 1.0) * 100.0).round() as u32
+            )
+        }
+        KaraokeRuntimeStatus::AiReady { backend, .. } => {
+            format!("AI separated instrumental active ({backend})")
+        }
+        KaraokeRuntimeStatus::Error(err) => format!("Karaoke error: {err}"),
+    };
+
+    let ytm_candidates: Option<(Option<String>, Vec<Track>)> = match karaoke_status {
+        KaraokeRuntimeStatus::YtmMatched {
+            matched,
+            candidates,
+        } => Some((Some(matched.id.clone()), candidates.clone())),
+        KaraokeRuntimeStatus::YtmFallbackDsp { candidates, .. } => {
+            Some((None, candidates.clone()))
+        }
+        _ => None,
+    };
+
+    let is_downloading_ai = matches!(
+        karaoke_status,
+        KaraokeRuntimeStatus::AiDownloadingModel { .. }
+    );
+    let dl_progress = match karaoke_status {
+        KaraokeRuntimeStatus::AiDownloadingModel { progress } => *progress,
+        _ => 0.0,
+    };
+
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .gap(s(12.0, scale))
+        .child(settings_toggle_row(
+            "karaoke-enabled-toggle",
+            "Karaoke vocal removal",
+            "Choose a method below to test and compare vocal suppression live.",
+            karaoke_cfg.enabled,
+            scale,
+            {
+                let st = state_entity.clone();
+                move |cx| {
+                    st.update(cx, |s, cx| s.toggle_karaoke(cx));
+                }
+            },
+        ))
+        .child(
+            div()
+                .w_full()
+                .px(s(10.0, scale))
+                .py(s(8.0, scale))
+                .rounded(s(10.0, scale))
+                .bg(theme::glass_surface())
+                .border_1()
+                .border_color(theme::glass_border())
+                .text_size(s(11.5, scale))
+                .text_color(theme::text_secondary())
+                .child(status_text),
+        )
+        .child(
+            div()
+                .text_size(s(13.0, scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_primary())
+                .child("Vocal removal method"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(s(6.0, scale))
+                .children(KaraokeMethod::all().into_iter().map(|method| {
+                    let active = karaoke_cfg.method == method;
+                    let st = state_entity.clone();
+                    let id = SharedString::from(format!("karaoke-method-{method:?}"));
+                    let card = div()
+                        .id(id.clone())
+                        .w_full()
+                        .px(s(12.0, scale))
+                        .py(s(9.0, scale))
+                        .rounded(s(10.0, scale))
+                        .border_1()
+                        .border_color(if active {
+                            theme::glass_rim_border()
+                        } else {
+                            theme::glass_border()
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap(s(2.0, scale))
+                        .on_click(move |_, _, cx| {
+                            st.update(cx, |s, cx| s.set_karaoke_method(method, cx));
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(s(12.5, scale))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_primary())
+                                        .child(method.display_name()),
+                                )
+                                .when(active, |row| {
+                                    row.child(
+                                        div()
+                                            .px(s(7.0, scale))
+                                            .py(s(2.0, scale))
+                                            .rounded(s(6.0, scale))
+                                            .bg(theme::active_pill())
+                                            .text_size(s(10.0, scale))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .child("Selected"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(s(11.0, scale))
+                                .text_color(theme::text_muted())
+                                .child(method.description()),
+                        );
+                    theme::apply_smooth_button_bg(
+                        card,
+                        id,
+                        active,
+                        theme::glass_surface(),
+                        theme::active_pill(),
+                        theme::glass_surface_hover(),
+                    )
+                })),
+        )
+        .child(div().w_full().h(px(1.0)).bg(theme::glass_border()));
+
+    match karaoke_cfg.method {
+        KaraokeMethod::HardPhaseCancel => {
+            col = col
+                .child(settings_slider_row(
+                    "slider-karaoke-reduction",
+                    "Vocal reduction",
+                    format!("{}%", (karaoke_cfg.vocal_reduction * 100.0).round() as u32),
+                    karaoke_cfg.vocal_reduction,
+                    slider_drag,
+                    scale,
+                    {
+                        let st = state_entity.clone();
+                        Rc::new(move |frac, cx| {
+                            let val = frac.clamp(0.0, 1.0);
+                            st.update(cx, |s, cx| {
+                                s.update_karaoke_settings(|k| k.vocal_reduction = val, cx);
+                            });
+                        })
+                    },
+                ))
+                .child(settings_slider_row(
+                    "slider-karaoke-lowcut",
+                    "Bass preserve cutoff",
+                    format!("{} Hz", karaoke_cfg.low_cut_hz.round() as u32),
+                    (karaoke_cfg.low_cut_hz - 80.0) / 270.0,
+                    slider_drag,
+                    scale,
+                    {
+                        let st = state_entity.clone();
+                        Rc::new(move |frac, cx| {
+                            let val = 80.0 + frac.clamp(0.0, 1.0) * 270.0;
+                            st.update(cx, |s, cx| {
+                                s.update_karaoke_settings(|k| k.low_cut_hz = val, cx);
+                            });
+                        })
+                    },
+                ))
+                .child(settings_slider_row(
+                    "slider-karaoke-highcut",
+                    "High preserve cutoff",
+                    format!("{} Hz", karaoke_cfg.high_cut_hz.round() as u32),
+                    (karaoke_cfg.high_cut_hz - 3000.0) / 13000.0,
+                    slider_drag,
+                    scale,
+                    {
+                        let st = state_entity.clone();
+                        Rc::new(move |frac, cx| {
+                            let val = 3000.0 + frac.clamp(0.0, 1.0) * 13000.0;
+                            st.update(cx, |s, cx| {
+                                s.update_karaoke_settings(|k| k.high_cut_hz = val, cx);
+                            });
+                        })
+                    },
+                ))
+                .child(settings_slider_row(
+                    "slider-karaoke-sideboost",
+                    "Instrumental boost",
+                    format!("{}%", (karaoke_cfg.side_boost * 100.0).round() as u32),
+                    (karaoke_cfg.side_boost - 1.0) / 0.8,
+                    slider_drag,
+                    scale,
+                    {
+                        let st = state_entity.clone();
+                        Rc::new(move |frac, cx| {
+                            let val = 1.0 + frac.clamp(0.0, 1.0) * 0.8;
+                            st.update(cx, |s, cx| {
+                                s.update_karaoke_settings(|k| k.side_boost = val, cx);
+                            });
+                        })
+                    },
+                ));
+        }
+        KaraokeMethod::SpectralCenter => {
+            col = col
+                .child(settings_slider_row(
+                    "slider-karaoke-reduction",
+                    "Vocal reduction",
+                    format!("{}%", (karaoke_cfg.vocal_reduction * 100.0).round() as u32),
+                    karaoke_cfg.vocal_reduction,
+                    slider_drag,
+                    scale,
+                    {
+                        let st = state_entity.clone();
+                        Rc::new(move |frac, cx| {
+                            let val = frac.clamp(0.0, 1.0);
+                            st.update(cx, |s, cx| {
+                                s.update_karaoke_settings(|k| k.vocal_reduction = val, cx);
+                            });
+                        })
+                    },
+                ))
+                .child(settings_slider_row(
+                    "slider-karaoke-spectral-aggr",
+                    "Mask aggressiveness",
+                    format!("{:.2}x", karaoke_cfg.spectral_aggressiveness),
+                    (karaoke_cfg.spectral_aggressiveness - 0.5) / 3.5,
+                    slider_drag,
+                    scale,
+                    {
+                        let st = state_entity.clone();
+                        Rc::new(move |frac, cx| {
+                            let val = 0.5 + frac.clamp(0.0, 1.0) * 3.5;
+                            st.update(cx, |s, cx| {
+                                s.update_karaoke_settings(|k| k.spectral_aggressiveness = val, cx);
+                            });
+                        })
+                    },
+                ))
+                .child(settings_slider_row(
+                    "slider-karaoke-spectral-tol",
+                    "Pan tolerance",
+                    format!("{}%", (karaoke_cfg.spectral_pan_tolerance * 100.0).round() as u32),
+                    karaoke_cfg.spectral_pan_tolerance / 0.5,
+                    slider_drag,
+                    scale,
+                    {
+                        let st = state_entity.clone();
+                        Rc::new(move |frac, cx| {
+                            let val = frac.clamp(0.0, 1.0) * 0.5;
+                            st.update(cx, |s, cx| {
+                                s.update_karaoke_settings(|k| k.spectral_pan_tolerance = val, cx);
+                            });
+                        })
+                    },
+                ))
+                .child(settings_slider_row(
+                    "slider-karaoke-lowcut",
+                    "Bass preserve cutoff",
+                    format!("{} Hz", karaoke_cfg.low_cut_hz.round() as u32),
+                    (karaoke_cfg.low_cut_hz - 80.0) / 270.0,
+                    slider_drag,
+                    scale,
+                    {
+                        let st = state_entity.clone();
+                        Rc::new(move |frac, cx| {
+                            let val = 80.0 + frac.clamp(0.0, 1.0) * 270.0;
+                            st.update(cx, |s, cx| {
+                                s.update_karaoke_settings(|k| k.low_cut_hz = val, cx);
+                            });
+                        })
+                    },
+                ))
+                .child(settings_slider_row(
+                    "slider-karaoke-sideboost",
+                    "Instrumental boost",
+                    format!("{}%", (karaoke_cfg.side_boost * 100.0).round() as u32),
+                    (karaoke_cfg.side_boost - 1.0) / 0.8,
+                    slider_drag,
+                    scale,
+                    {
+                        let st = state_entity.clone();
+                        Rc::new(move |frac, cx| {
+                            let val = 1.0 + frac.clamp(0.0, 1.0) * 0.8;
+                            st.update(cx, |s, cx| {
+                                s.update_karaoke_settings(|k| k.side_boost = val, cx);
+                            });
+                        })
+                    },
+                ));
+        }
+        KaraokeMethod::YtmInstrumental => {
+            col = col
+                .child(settings_slider_row(
+                    "slider-karaoke-ytm-diff",
+                    "Max duration mismatch",
+                    format!("±{}s", karaoke_cfg.ytm_max_duration_diff_secs),
+                    (karaoke_cfg.ytm_max_duration_diff_secs.saturating_sub(2) as f32) / 13.0,
+                    slider_drag,
+                    scale,
+                    {
+                        let st = state_entity.clone();
+                        Rc::new(move |frac, cx| {
+                            let val = (2.0 + frac.clamp(0.0, 1.0) * 13.0).round() as u32;
+                            st.update(cx, |s, cx| {
+                                s.update_karaoke_settings(
+                                    |k| k.ytm_max_duration_diff_secs = val,
+                                    cx,
+                                );
+                            });
+                        })
+                    },
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(s(12.5, scale))
+                                .text_color(theme::text_primary())
+                                .child("Fallback DSP when no match"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(s(6.0, scale))
+                                .children(KaraokeDspFallback::all().into_iter().map(|fb| {
+                                    let active = karaoke_cfg.fallback_dsp == fb;
+                                    let st = state_entity.clone();
+                                    settings_pill(
+                                        format!("karaoke-fb-{fb:?}"),
+                                        fb.display_name(),
+                                        active,
+                                        scale,
+                                        move |cx| {
+                                            st.update(cx, |s, cx| {
+                                                s.update_karaoke_settings(
+                                                    |k| k.fallback_dsp = fb,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    )
+                                })),
+                        ),
+                );
+
+            if let Some((matched_id, candidates)) = ytm_candidates
+                && !candidates.is_empty()
+            {
+                col = col
+                    .child(
+                        div()
+                            .text_size(s(12.0, scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .child("Instrumental candidates for current track"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(s(5.0, scale))
+                            .children(candidates.into_iter().map(|cand| {
+                                let is_cur = matched_id.as_deref() == Some(cand.id.as_str());
+                                let label = format!(
+                                    "{} • {} ({})",
+                                    cand.title,
+                                    cand.artist,
+                                    crate::models::format_duration(cand.duration_secs)
+                                );
+                                let st = state_entity.clone();
+                                let cand_click = cand.clone();
+                                let id = SharedString::from(format!("ytm-cand-{}", cand.id));
+                                let row = div()
+                                    .id(id.clone())
+                                    .w_full()
+                                    .px(s(10.0, scale))
+                                    .py(s(7.0, scale))
+                                    .rounded(s(8.0, scale))
+                                    .border_1()
+                                    .border_color(if is_cur {
+                                        theme::glass_rim_border()
+                                    } else {
+                                        theme::glass_border()
+                                    })
+                                    .cursor_pointer()
+                                    .text_size(s(11.5, scale))
+                                    .text_color(theme::text_primary())
+                                    .truncate()
+                                    .on_click(move |_, _, cx| {
+                                        st.update(cx, |s, cx| {
+                                            s.select_ytm_instrumental_candidate(
+                                                cand_click.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child(label);
+                                theme::apply_smooth_button_bg(
+                                    row,
+                                    id,
+                                    is_cur,
+                                    theme::glass_surface(),
+                                    theme::active_pill(),
+                                    theme::glass_surface_hover(),
+                                )
+                            })),
+                    );
+            }
+        }
+        KaraokeMethod::AiStemSeparation => {
+            let size_label = ai_model_bytes
+                .map(|b| format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)))
+                .unwrap_or_else(|| "Not downloaded".to_string());
+
+            col = col
+                .child(
+                    div()
+                        .w_full()
+                        .p(s(10.0, scale))
+                        .rounded(s(10.0, scale))
+                        .bg(theme::glass_surface())
+                        .border_1()
+                        .border_color(theme::glass_border())
+                        .flex()
+                        .flex_col()
+                        .gap(s(8.0, scale))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(s(2.0, scale))
+                                        .child(
+                                            div()
+                                                .text_size(s(12.5, scale))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::text_primary())
+                                                .child("UVR-MDX-NET-Inst_HQ_3.onnx"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(s(11.0, scale))
+                                                .text_color(theme::text_muted())
+                                                .child(format!(
+                                                    "Status: {} • Backend: {ai_backend_label}",
+                                                    if ai_model_installed {
+                                                        format!("Installed ({size_label})")
+                                                    } else {
+                                                        "Missing (downloads runtime + model)".to_string()
+                                                    }
+                                                )),
+                                        ),
+                                )
+                                .child({
+                                    let st = state_entity.clone();
+                                    if ai_model_installed {
+                                        settings_pill(
+                                            "karaoke-ai-delete-model",
+                                            "Delete Model",
+                                            false,
+                                            scale,
+                                            move |cx| {
+                                                st.update(cx, |s, cx| {
+                                                    s.delete_ai_karaoke_model(cx);
+                                                });
+                                            },
+                                        )
+                                    } else if is_downloading_ai {
+                                        settings_pill(
+                                            "karaoke-ai-downloading",
+                                            format!("{}%", (dl_progress * 100.0).round() as u32),
+                                            true,
+                                            scale,
+                                            |_| {},
+                                        )
+                                    } else {
+                                        settings_pill(
+                                            "karaoke-ai-download-model",
+                                            "Download (~70 MB)",
+                                            true,
+                                            scale,
+                                            move |cx| {
+                                                st.update(cx, |s, cx| {
+                                                    s.download_ai_karaoke_model(cx);
+                                                });
+                                            },
+                                        )
+                                    }
+                                }),
+                        )
+                        .when(is_downloading_ai, |card| {
+                            card.child(
+                                div()
+                                    .w_full()
+                                    .h(s(5.0, scale))
+                                    .rounded(s(3.0, scale))
+                                    .bg(theme::glass_border())
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(dl_progress.clamp(0.02, 1.0)))
+                                            .bg(theme::text_primary()),
+                                    ),
+                            )
+                        }),
+                )
+                .child(settings_toggle_row(
+                    "karaoke-ai-preview-toggle",
+                    "Instant DSP preview while separating",
+                    "Play DSP vocal cancellation immediately until AI separation finishes.",
+                    karaoke_cfg.ai_preview_dsp,
+                    scale,
+                    {
+                        let st = state_entity.clone();
+                        move |cx| {
+                            st.update(cx, |s, cx| {
+                                s.update_karaoke_settings(
+                                    |k| k.ai_preview_dsp = !k.ai_preview_dsp,
+                                    cx,
+                                );
+                            });
+                        }
+                    },
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(s(12.5, scale))
+                                .text_color(theme::text_primary())
+                                .child("Preview DSP method"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(s(6.0, scale))
+                                .children(KaraokeDspFallback::all().into_iter().map(|fb| {
+                                    let active = karaoke_cfg.fallback_dsp == fb;
+                                    let st = state_entity.clone();
+                                    settings_pill(
+                                        format!("karaoke-ai-fb-{fb:?}"),
+                                        fb.display_name(),
+                                        active,
+                                        scale,
+                                        move |cx| {
+                                            st.update(cx, |s, cx| {
+                                                s.update_karaoke_settings(
+                                                    |k| k.fallback_dsp = fb,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    )
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(s(12.0, scale))
+                                .text_color(theme::text_secondary())
+                                .child(format!("Cached separated tracks: {ai_stem_count}/8")),
+                        )
+                        .child({
+                            let st = state_entity.clone();
+                            settings_pill(
+                                "karaoke-ai-clear-cache",
+                                "Clear Stem Cache",
+                                false,
+                                scale,
+                                move |cx| {
+                                    st.update(cx, |s, cx| s.clear_ai_stem_cache(cx));
+                                },
+                            )
+                        }),
+                );
+        }
+    }
+
+    col.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_playlist_modal(
+    state_entity: &Entity<EchoState>,
+    view_handle: &Entity<EchoApp>,
+    modal: &PlaylistModalState,
+    palette: AmbientPalette,
+    angle_deg: f32,
+    scale: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+    cx: &App,
+) -> AnyElement {
+    let is_editing = modal.editing_id.is_some();
+    let cover_img = modal
+        .cover_url
+        .as_deref()
+        .and_then(|u| state_entity.read(cx).get_image(u));
+    let has_cover = modal.cover_url.is_some();
+    let box_w = s(440.0, scale).min(px((viewport_width - 32.0).max(280.0)));
+    let max_h = px((viewport_height - 48.0).max(260.0));
+    let corner_r = s(14.0, scale);
+    let vh_backdrop = view_handle.clone();
+    let vh_cancel = view_handle.clone();
+    let vh_pick = view_handle.clone();
+    let vh_clear = view_handle.clone();
+    let vh_submit = view_handle.clone();
+
+    div()
+        .id("playlist-modal-backdrop")
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .bg(rgba(0x050508b8))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            cx.stop_propagation();
+            vh_backdrop.update(cx, |app, cx| {
+                app.playlist_modal = None;
+                cx.notify();
+            });
+        })
+        .child(
+            div()
+                .id("playlist-modal-card")
+                .occlude()
+                .relative()
+                .w(box_w)
+                .max_h(max_h)
+                .rounded(corner_r)
+                .border_1()
+                .border_color(theme::glass_rim_border())
+                .shadow(vec![theme::glass_shadow(scale)])
+                .overflow_hidden()
+                .p(s(22.0, scale))
+                .flex()
+                .flex_col()
+                .gap(s(18.0, scale))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(theme::floating_glass_layers(palette, angle_deg, corner_r))
+                .child(
+                    div()
+                        .text_size(s(20.0, scale))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::text_primary())
+                        .child(if is_editing {
+                            "Edit Playlist"
+                        } else {
+                            "New Playlist"
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(s(16.0, scale))
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(s(92.0, scale))
+                                .rounded(s(10.0, scale))
+                                .bg(theme::glass_surface())
+                                .border_1()
+                                .border_color(theme::glass_border())
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when_some(cover_img, |el, render_img| {
+                                    el.child(img(render_img).size_full().object_fit(ObjectFit::Cover))
+                                })
+                                .when(modal.cover_url.is_none(), |el| {
+                                    el.child(
+                                        svg()
+                                            .path("icons/music-note.svg")
+                                            .size(s(32.0, scale))
+                                            .text_color(theme::text_muted()),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(s(8.0, scale))
+                                .child({
+                                    let btn = div()
+                                        .id("playlist-cover-pick")
+                                        .px(s(14.0, scale))
+                                        .py(s(8.0, scale))
+                                        .rounded(s(8.0, scale))
+                                        .border_1()
+                                        .border_color(theme::glass_border())
+                                        .cursor_pointer()
+                                        .text_size(s(13.0, scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_primary())
+                                        .on_click(move |_, _, cx| {
+                                            vh_pick.update(cx, |app, cx| {
+                                                app.pick_playlist_cover(cx);
+                                            });
+                                        })
+                                        .child("Choose Cover Image...");
+                                    theme::apply_smooth_hover(
+                                        btn,
+                                        "playlist-cover-pick",
+                                        theme::glass_surface(),
+                                        theme::glass_surface_hover(),
+                                    )
+                                })
+                                .when(has_cover, |col| {
+                                    let btn = div()
+                                        .id("playlist-cover-clear")
+                                        .px(s(14.0, scale))
+                                        .py(s(6.0, scale))
+                                        .rounded(s(8.0, scale))
+                                        .border_1()
+                                        .border_color(theme::glass_border())
+                                        .cursor_pointer()
+                                        .text_size(s(12.0, scale))
+                                        .text_color(theme::text_secondary())
+                                        .on_click(move |_, _, cx| {
+                                            vh_clear.update(cx, |app, cx| {
+                                                if let Some(m) = app.playlist_modal.as_mut() {
+                                                    m.cover_url = None;
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child("Remove Cover");
+                                    col.child(theme::apply_smooth_hover(
+                                        btn,
+                                        "playlist-cover-clear",
+                                        theme::glass_surface(),
+                                        theme::glass_surface_hover(),
+                                    ))
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(s(6.0, scale))
+                        .child(
+                            div()
+                                .text_size(s(13.0, scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_secondary())
+                                .child("Playlist Name"),
+                        )
+                        .child(
+                            div()
+                                .h(s(40.0, scale))
+                                .px(s(12.0, scale))
+                                .rounded(s(8.0, scale))
+                                .bg(theme::glass_surface())
+                                .border_1()
+                                .border_color(theme::glass_border())
+                                .flex()
+                                .items_center()
+                                .child(modal.name_input.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(s(10.0, scale))
+                        .child({
+                            let btn = div()
+                                .id("playlist-modal-cancel")
+                                .px(s(16.0, scale))
+                                .py(s(8.0, scale))
+                                .rounded(s(8.0, scale))
+                                .border_1()
+                                .border_color(theme::glass_border())
+                                .cursor_pointer()
+                                .text_size(s(13.0, scale))
+                                .text_color(theme::text_secondary())
+                                .on_click(move |_, _, cx| {
+                                    vh_cancel.update(cx, |app, cx| {
+                                        app.playlist_modal = None;
+                                        cx.notify();
+                                    });
+                                })
+                                .child("Cancel");
+                            theme::apply_smooth_hover(
+                                btn,
+                                "playlist-modal-cancel",
+                                theme::glass_surface(),
+                                theme::glass_surface_hover(),
+                            )
+                        })
+                        .child({
+                            let btn = div()
+                                .id("playlist-modal-submit")
+                                .px(s(18.0, scale))
+                                .py(s(8.0, scale))
+                                .rounded(s(8.0, scale))
+                                .border_1()
+                                .border_color(theme::glass_rim_border())
+                                .cursor_pointer()
+                                .text_size(s(13.0, scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .on_click(move |_, _, cx| {
+                                    vh_submit.update(cx, |app, cx| {
+                                        app.submit_playlist_modal(cx);
+                                    });
+                                })
+                                .child(if is_editing { "Save" } else { "Create" });
+                            theme::apply_smooth_hover(
+                                btn,
+                                "playlist-modal-submit",
+                                theme::active_pill(),
+                                theme::glass_surface_hover(),
+                            )
+                        }),
+                ),
+        )
         .into_any_element()
 }
 

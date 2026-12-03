@@ -16,7 +16,9 @@ use reqwest::Client;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::StorageError;
-use crate::models::{AlbumItem, AmbientPalette, LyricsData, ShaderSettings, Track};
+use crate::models::{
+    AlbumItem, AmbientPalette, CustomPlaylist, LyricsData, ShaderSettings, Track,
+};
 
 const MAX_MEMORY_IMAGES: usize = 256;
 const MAX_DISK_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
@@ -80,6 +82,11 @@ impl LocalStore {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS custom_playlists (
+                id TEXT PRIMARY KEY,
+                json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
             ",
         )?;
         Ok(())
@@ -140,6 +147,37 @@ impl LocalStore {
         for json in rows.flatten() {
             if let Ok(album) = serde_json::from_str::<AlbumItem>(&json) {
                 out.push(album);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_custom_playlist(&self, playlist: &CustomPlaylist) -> Result<(), StorageError> {
+        let json = serde_json::to_string(playlist)?;
+        self.conn.lock().execute(
+            "INSERT OR REPLACE INTO custom_playlists (id, json, updated_at) VALUES (?1, ?2, ?3)",
+            params![playlist.id, json, playlist.updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_custom_playlist(&self, playlist_id: &str) -> Result<(), StorageError> {
+        self.conn.lock().execute(
+            "DELETE FROM custom_playlists WHERE id = ?1",
+            params![playlist_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_custom_playlists(&self) -> Result<Vec<CustomPlaylist>, StorageError> {
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare("SELECT json FROM custom_playlists ORDER BY updated_at DESC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for json in rows.flatten() {
+            if let Ok(pl) = serde_json::from_str::<CustomPlaylist>(&json) {
+                out.push(pl);
             }
         }
         Ok(out)
@@ -271,6 +309,10 @@ impl ImageCache {
     }
 
     async fn fetch_or_read_disk(&self, cache_key: &str, url: &str) -> Option<Vec<u8>> {
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            let local_path = url.strip_prefix("file:///").or_else(|| url.strip_prefix("file://")).unwrap_or(url);
+            return tokio::fs::read(local_path).await.ok();
+        }
         let disk_path = self.disk_dir.join(format!("{:016x}.img", hash_str(cache_key)));
         if let Ok(cached) = tokio::fs::read(&disk_path).await {
             return Some(cached);
@@ -328,7 +370,12 @@ impl ImageCache {
         url: &str,
         shader: ShaderSettings,
     ) -> Option<ActiveArtwork> {
-        let hi_url = crate::services::ytm::upgrade_artwork_url(url, 600);
+        let is_remote = url.starts_with("http://") || url.starts_with("https://");
+        let hi_url = if is_remote {
+            crate::services::ytm::upgrade_artwork_url(url, 600)
+        } else {
+            url.to_string()
+        };
         let cache_key = format!("hi:{hi_url}");
         let bytes = match self.fetch_or_read_disk(&cache_key, &hi_url).await {
             Some(b) => b,

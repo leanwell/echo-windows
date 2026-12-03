@@ -22,6 +22,7 @@ use crate::assets::EchoAssets;
 use crate::services::audio::AudioHandle;
 use crate::services::lyrics::LyricsService;
 use crate::services::smtc::WindowsSmtc;
+use crate::services::stem_separator::StemSeparatorService;
 use crate::services::storage::{ImageCache, LocalStore, app_cache_dir};
 use crate::services::ytm::YouTubeMusicService;
 use crate::state::{EchoState, Services};
@@ -65,7 +66,8 @@ fn main() {
         YouTubeMusicService::new(Some(&cache_dir))
             .expect("initialize YouTube Music InnerTube client"),
     );
-    let lyrics = Arc::new(LyricsService::new(store.clone()));
+    let lyrics = Arc::new(LyricsService::new(store.clone(), ytm.clone()));
+    let stem_separator = Arc::new(StemSeparatorService::new());
     let images = Arc::new(ImageCache::new());
 
     let (audio_tx, audio_rx) = mpsc::unbounded_channel();
@@ -78,6 +80,7 @@ fn main() {
         runtime,
         ytm,
         lyrics,
+        stem_separator,
         store,
         images,
         audio,

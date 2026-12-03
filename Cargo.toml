@@ -9,7 +9,10 @@ gpui = "0.2.2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "process", "fs", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "gzip", "stream"] }
 rustypipe = { version = "0.11", default-features = false, features = ["native-tls"] }
-rodio = { version = "0.23", default-features = false, features = ["playback", "mp4", "mp3", "vorbis"] }
+rodio = { version = "0.23", default-features = false, features = ["playback", "mp4", "mp3", "vorbis", "wav"] }
+rustfft = "6"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "directml", "api-20"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 souvlaki = { version = "0.9", default-features = false }
 quick-xml = "0.42"
