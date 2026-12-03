@@ -362,7 +362,7 @@ impl KaraokeMethod {
         match self {
             Self::HardPhaseCancel => "Hard L-R",
             Self::SpectralCenter => "Spectral",
-            Self::YtmInstrumental => "YTM Inst",
+            Self::YtmInstrumental => "YTM",
             Self::AiStemSeparation => "AI Stem",
         }
     }
@@ -472,7 +472,7 @@ impl KaraokeRuntimeStatus {
             Self::Off => None,
             Self::DspActive(m) => Some(m.short_label().to_string()),
             Self::SearchingYtm => Some("Searching...".to_string()),
-            Self::YtmMatched { .. } => Some("YTM Inst".to_string()),
+            Self::YtmMatched { .. } => Some("YTM".to_string()),
             Self::YtmFallbackDsp { .. } => Some("DSP Fallback".to_string()),
             Self::AiModelMissing => Some("AI Model Needed".to_string()),
             Self::AiDownloadingModel { progress } => {
@@ -560,6 +560,8 @@ pub struct ShaderSettings {
     pub beat_threshold: f32,
     pub speed_multiplier: f32,
     pub scale_boost_pct: f32,
+    pub seekbar_match_album_art: bool,
+    pub seekbar_custom_color: u32,
 }
 
 impl Default for ShaderSettings {
@@ -581,6 +583,8 @@ impl Default for ShaderSettings {
             beat_threshold: 0.75,
             speed_multiplier: 4.0,
             scale_boost_pct: 2.0,
+            seekbar_match_album_art: true,
+            seekbar_custom_color: 0x7B5CFAFF,
         }
     }
 }

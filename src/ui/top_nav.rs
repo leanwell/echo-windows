@@ -22,10 +22,7 @@ pub fn render_top_nav(
 ) -> impl IntoElement {
     let state = state_entity.read(cx);
     let scale = state.ui_scale;
-    let active_route = match &state.route {
-        Route::Expanded(_) => &state.previous_dashboard_route,
-        other => other,
-    };
+    let active_route = state.underlying_dashboard_route();
     let active_tab_idx = match active_route {
         Route::Home => Some(0usize),
         Route::Discover => Some(1usize),

@@ -8,7 +8,7 @@ use gpui::{
     StyledImage as _, Window, div, hsla, img, linear_color_stop, linear_gradient, point, px, rgba,
 };
 
-use crate::models::AmbientPalette;
+use crate::models::{AmbientPalette, ShaderSettings};
 use crate::ui::motion;
 
 pub const FONT_FAMILY: &str = "Inter";
@@ -339,8 +339,30 @@ pub fn active_pill() -> Rgba {
     rgba(0x939CFF38)
 }
 
+pub const DEFAULT_SEEKBAR_COLOR: u32 = 0x7B5CFAFF;
+
 pub fn accent_seeker() -> Rgba {
-    rgba(0x7B5CFAFF)
+    rgba(DEFAULT_SEEKBAR_COLOR)
+}
+
+pub fn seekbar_color(shader: ShaderSettings, palette: AmbientPalette) -> Rgba {
+    if shader.enabled && shader.seekbar_match_album_art {
+        let p = palette.primary_hsl;
+        let h = p[0];
+        let sat = (p[1] * 1.15).clamp(0.45, 0.90);
+        let l = 0.62;
+        Rgba::from(hsla(h, sat, l, 1.0))
+    } else {
+        rgba(shader.seekbar_custom_color)
+    }
+}
+
+pub fn rgba_to_u32(c: Rgba) -> u32 {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (r << 24) | (g << 16) | (b << 8) | a
 }
 
 pub fn scroll_track() -> Rgba {

@@ -12,8 +12,8 @@ use gpui::{
 };
 
 use crate::models::{
-    ExpandedTab, KaraokeMethod, KaraokeRuntimeStatus, LoadState, LyricLine, LyricWord,
-    LyricsAlign, LyricsData, LyricsSettings, LyricsSource, LyricsSourceAttemptStatus,
+    ExpandedTab, KaraokeMethod, KaraokeRuntimeStatus, LoadState, LyricLine,
+    LyricWord, LyricsAlign, LyricsData, LyricsSettings, LyricsSource, LyricsSourceAttemptStatus,
     LyricsTheme, RepeatMode, SyncKind, Track, format_duration, format_millis,
 };
 use crate::state::EchoState;
@@ -81,7 +81,6 @@ pub struct ExpandedScrollHandles {
     pub cover_hovered: Rc<Cell<bool>>,
     pub lyrics_btn_hovered: Rc<Cell<bool>>,
     pub fs_btn_hovered: Rc<Cell<bool>>,
-    pub mobile_back_hovered: Rc<Cell<bool>>,
     pub back_to_top_hovered: Rc<Cell<bool>>,
     pub resume_btn_hovered: Rc<Cell<bool>>,
     pub fs_tabs_hovered: Rc<Cell<bool>>,
@@ -95,8 +94,11 @@ pub struct ExpandedScrollHandles {
     pub line_transition_at: Instant,
     pub lyrics_picker_open: Rc<Cell<bool>>,
     pub karaoke_popover_open: Rc<Cell<bool>>,
+    pub karaoke_ytm_browser_open: Rc<Cell<bool>>,
+    pub lyrics_topbar_hovered: Rc<Cell<bool>>,
     pub lyrics_title_input: Option<Entity<SearchInput>>,
     pub lyrics_artist_input: Option<Entity<SearchInput>>,
+    pub ytm_search_input: Option<Entity<SearchInput>>,
     pub on_open_karaoke_settings: Option<OpenSettingsFn>,
 }
 
@@ -133,7 +135,6 @@ impl ExpandedScrollHandles {
             cover_hovered: Rc::new(Cell::new(false)),
             lyrics_btn_hovered: Rc::new(Cell::new(false)),
             fs_btn_hovered: Rc::new(Cell::new(false)),
-            mobile_back_hovered: Rc::new(Cell::new(false)),
             back_to_top_hovered: Rc::new(Cell::new(false)),
             resume_btn_hovered: Rc::new(Cell::new(false)),
             fs_tabs_hovered: Rc::new(Cell::new(false)),
@@ -147,8 +148,11 @@ impl ExpandedScrollHandles {
             line_transition_at: Instant::now(),
             lyrics_picker_open: Rc::new(Cell::new(false)),
             karaoke_popover_open: Rc::new(Cell::new(false)),
+            karaoke_ytm_browser_open: Rc::new(Cell::new(false)),
+            lyrics_topbar_hovered: Rc::new(Cell::new(false)),
             lyrics_title_input: None,
             lyrics_artist_input: None,
+            ytm_search_input: None,
             on_open_karaoke_settings: None,
         }
     }
@@ -302,6 +306,7 @@ pub fn render_expanded(
         muted,
         is_saved,
         is_fullscreen,
+        seeker_color,
     ) = {
         let state = state_entity.read(cx);
         let cur = state.current_track().cloned();
@@ -326,6 +331,7 @@ pub fn render_expanded(
             state.muted,
             saved,
             state.expanded_fullscreen,
+            theme::seekbar_color(state.shader_settings, state.ambient_palette),
         )
     };
 
@@ -334,102 +340,21 @@ pub fn render_expanded(
     let vp_h = f32::from(viewport.height).max(400.0);
     let is_mobile = vp_w < 900.0;
 
-    if is_mobile && handles.mobile_lyrics_open.get() {
-        let mobile_col_w = (vp_w - 28.0).clamp(240.0, sf(620.0, scale));
-        let back_flag = handles.mobile_lyrics_open.clone();
-        let back_hovered = handles.mobile_back_hovered.get();
-        let back_hover_cell = handles.mobile_back_hovered.clone();
-        let back_hover_reset = handles.mobile_back_hovered.clone();
-        let notify_back_hover = on_notify.clone();
-        let notify_back = on_notify.clone();
-        let lyrics_view = render_lyrics(
-            state_entity,
-            handles,
-            pos_ms,
-            dur_ms,
-            on_notify,
-            scale,
-            window,
-            cx,
-        );
+    let mobile_lyrics_open = is_mobile && handles.mobile_lyrics_open.get();
+    let mobile_lyrics_t = if is_mobile {
+        motion::spring(
+            "expanded-mobile-lyrics-open",
+            if mobile_lyrics_open { 1.0 } else { 0.0 },
+            MotionProfile::Route,
+        )
+        .clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let show_mobile_track = is_mobile && (!mobile_lyrics_open || mobile_lyrics_t < 0.995);
+    let show_mobile_lyrics = is_mobile && (mobile_lyrics_open || mobile_lyrics_t > 0.005);
 
-        return div()
-            .flex_1()
-            .w_full()
-            .h_full()
-            .px(s(14.0, scale))
-            .py(s(16.0, scale))
-            .flex()
-            .flex_col()
-            .items_center()
-            .overflow_hidden()
-            .child(
-                div()
-                    .w(px(mobile_col_w))
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .overflow_hidden()
-                    .child(lyrics_view)
-                    .child(
-                        div()
-                            .id("mobile-lyrics-back-zone")
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .w(s(76.0, scale))
-                            .h(s(76.0, scale))
-                            .p(s(8.0, scale))
-                            .flex()
-                            .items_start()
-                            .justify_start()
-                            .on_hover(move |hovered, _, cx| {
-                                if back_hover_cell.replace(*hovered) != *hovered {
-                                    notify_back_hover(cx);
-                                }
-                            })
-                            .child({
-                                let back_op = motion::spring(
-                                    "expanded-mobile-lyrics-back-op",
-                                    if back_hovered { 1.0 } else { 0.0 },
-                                    MotionProfile::Hover,
-                                )
-                                .clamp(0.0, 1.0);
-                                let btn = div()
-                                    .id("expanded-mobile-lyrics-back")
-                                    .size(s(36.0, scale))
-                                    .rounded(s(18.0, scale))
-                                    .border_1()
-                                    .border_color(theme::glass_rim_border())
-                                    .opacity(back_op)
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .tooltip(move |_, cx| theme::TooltipPill::build("Back", scale, cx))
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        back_hover_reset.set(false);
-                                        back_flag.set(false);
-                                        notify_back(cx);
-                                    })
-                                    .child(
-                                        svg()
-                                            .path("icons/chevron-left.svg")
-                                            .size(s(20.0, scale))
-                                            .text_color(theme::text_primary()),
-                                    );
-                                theme::apply_smooth_hover(
-                                    btn,
-                                    "expanded-mobile-lyrics-back",
-                                    rgba(0x141022CC),
-                                    theme::active_pill(),
-                                )
-                            }),
-                    ),
-            )
-            .into_any_element();
-    }
+    let cover_card_needed = !is_mobile || show_mobile_track;
 
     let base_cover_px = sf(540.0, scale);
     let cover_px = if is_mobile {
@@ -521,6 +446,12 @@ pub fn render_expanded(
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         lyr_flag.set(true);
+                        motion::trigger_from(
+                            "expanded-mobile-lyrics-open",
+                            0.0,
+                            1.0,
+                            MotionProfile::Route,
+                        );
                         st_lyr.update(cx, |s, cx| s.open_expanded_tab(ExpandedTab::Lyrics, cx));
                         n_lyr(cx);
                     })
@@ -585,114 +516,207 @@ pub fn render_expanded(
         });
 
     if is_mobile {
-        let mobile_col_w = (vp_w - 32.0).clamp(240.0, sf(540.0, scale));
-        let mobile_scrolled = (-f32::from(handles.mobile_scroll.offset().y)) > 120.0;
-        let mobile_hover_cell = handles.up_next_hovered.clone();
-        let top_btn_hover_cell = handles.back_to_top_hovered.clone();
-        let top_btn_visible = handles.up_next_hovered.get() || handles.back_to_top_hovered.get();
-        let notify_mobile_hover = on_notify.clone();
-        let notify_top_hover = on_notify.clone();
-        let scroll_for_top = handles.mobile_scroll.clone();
-        let notify_top_click = on_notify.clone();
-        let up_next_inline = render_up_next(
-            state_entity,
-            handles,
-            on_open_menu,
-            on_notify.clone(),
-            scale,
-            true,
-            cx,
-        );
+        let _ = cover_card_needed;
+        let mobile_track_el = if show_mobile_track {
+            let mobile_col_w = (vp_w - 32.0).clamp(240.0, sf(540.0, scale));
+            let mobile_scrolled = (-f32::from(handles.mobile_scroll.offset().y)) > 120.0;
+            let mobile_hover_cell = handles.up_next_hovered.clone();
+            let top_btn_hover_cell = handles.back_to_top_hovered.clone();
+            let top_btn_visible =
+                handles.up_next_hovered.get() || handles.back_to_top_hovered.get();
+            let notify_mobile_hover = on_notify.clone();
+            let notify_top_hover = on_notify.clone();
+            let scroll_for_top = handles.mobile_scroll.clone();
+            let notify_top_click = on_notify.clone();
+            let up_next_inline = render_up_next(
+                state_entity,
+                handles,
+                on_open_menu,
+                on_notify.clone(),
+                scale,
+                true,
+                cx,
+            );
+
+            Some(
+                div()
+                    .id("expanded-mobile-wrapper")
+                    .flex_1()
+                    .w_full()
+                    .h_full()
+                    .relative()
+                    .on_hover(move |hovered, _, cx| {
+                        if mobile_hover_cell.replace(*hovered) != *hovered {
+                            notify_mobile_hover(cx);
+                        }
+                    })
+                    .child(
+                        div()
+                            .id("expanded-mobile-scroll")
+                            .track_scroll(&handles.mobile_scroll)
+                            .size_full()
+                            .overflow_y_scroll()
+                            .on_scroll_wheel(|_, window, _| {
+                                window.refresh();
+                            })
+                            .px(s(16.0, scale))
+                            .py(s(20.0, scale))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(mobile_col_w))
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(s(18.0, scale))
+                                    .child(cover_card)
+                                    .when(is_fullscreen, |col| {
+                                        col.when_some(current.as_ref(), |col, track| {
+                                            col.child(render_fullscreen_controls(
+                                                state_entity,
+                                                track,
+                                                pos_ms,
+                                                dur_ms,
+                                                is_playing,
+                                                is_buffering,
+                                                shuffle,
+                                                repeat_mode,
+                                                muted,
+                                                is_saved,
+                                                handles,
+                                                on_notify.clone(),
+                                                cover_size,
+                                                seeker_color,
+                                                scale,
+                                            ))
+                                        })
+                                    })
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .pt(s(6.0, scale))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(s(12.0, scale))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .pb(s(8.0, scale))
+                                                    .border_b_1()
+                                                    .border_color(theme::glass_border())
+                                                    .text_size(s(18.0, scale))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme::text_primary())
+                                                    .child("UP NEXT"),
+                                            )
+                                            .child(up_next_inline),
+                                    ),
+                            ),
+                    )
+                    .when(mobile_scrolled, |wrapper| {
+                        wrapper.child(render_back_to_top_button(
+                            "mobile-upnext-back-to-top",
+                            "mobile-upnext-top-op",
+                            top_btn_visible,
+                            s(18.0, scale),
+                            scale,
+                            top_btn_hover_cell,
+                            notify_top_hover,
+                            notify_top_click,
+                            scroll_for_top,
+                        ))
+                    })
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let mobile_lyrics_el = if show_mobile_lyrics {
+            let mobile_col_w = (vp_w - 28.0).clamp(240.0, sf(620.0, scale));
+            let lyrics_view = render_lyrics(
+                state_entity,
+                handles,
+                pos_ms,
+                dur_ms,
+                on_notify,
+                scale,
+                true,
+                window,
+                cx,
+            );
+            Some(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .h_full()
+                    .px(s(14.0, scale))
+                    .py(s(16.0, scale))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w(px(mobile_col_w))
+                            .flex_1()
+                            .min_h_0()
+                            .relative()
+                            .overflow_hidden()
+                            .child(lyrics_view),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
 
         return div()
-            .id("expanded-mobile-wrapper")
+            .id("expanded-mobile-stage")
             .flex_1()
             .w_full()
             .h_full()
             .relative()
-            .on_hover(move |hovered, _, cx| {
-                if mobile_hover_cell.replace(*hovered) != *hovered {
-                    notify_mobile_hover(cx);
-                }
+            .overflow_hidden()
+            .when_some(mobile_track_el, |stage, el| {
+                let track_shift = -32.0 * mobile_lyrics_t;
+                let track_op = (1.0 - mobile_lyrics_t * 1.1).clamp(0.0, 1.0);
+                stage.child(
+                    div()
+                        .id("expanded-mobile-track-layer")
+                        .absolute()
+                        .inset_0()
+                        .left(px(track_shift))
+                        .opacity(track_op)
+                        .flex()
+                        .flex_col()
+                        .child(el),
+                )
             })
-            .child(
-                div()
-                    .id("expanded-mobile-scroll")
-                    .track_scroll(&handles.mobile_scroll)
-                    .size_full()
-                    .overflow_y_scroll()
-                    .on_scroll_wheel(|_, window, _| {
-                        window.refresh();
-                    })
-                    .px(s(16.0, scale))
-                    .py(s(20.0, scale))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .child(
-                        div()
-                            .w(px(mobile_col_w))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(s(18.0, scale))
-                            .child(cover_card)
-                            .when(is_fullscreen, |col| {
-                                col.when_some(current.as_ref(), |col, track| {
-                                    col.child(render_fullscreen_controls(
-                                        state_entity,
-                                        track,
-                                        pos_ms,
-                                        dur_ms,
-                                        is_playing,
-                                        is_buffering,
-                                        shuffle,
-                                        repeat_mode,
-                                        muted,
-                                        is_saved,
-                                        handles,
-                                        on_notify,
-                                        cover_size,
-                                        scale,
-                                    ))
-                                })
-                            })
-                            .child(
-                                div()
-                                    .w_full()
-                                    .pt(s(6.0, scale))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(s(12.0, scale))
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .pb(s(8.0, scale))
-                                            .border_b_1()
-                                            .border_color(theme::glass_border())
-                                            .text_size(s(18.0, scale))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme::text_primary())
-                                            .child("UP NEXT"),
-                                    )
-                                    .child(up_next_inline),
-                            ),
-                    ),
-            )
-            .when(mobile_scrolled, |wrapper| {
-                wrapper.child(render_back_to_top_button(
-                    "mobile-upnext-back-to-top",
-                    "mobile-upnext-top-op",
-                    top_btn_visible,
-                    s(18.0, scale),
-                    scale,
-                    top_btn_hover_cell,
-                    notify_top_hover,
-                    notify_top_click,
-                    scroll_for_top,
-                ))
+            .when_some(mobile_lyrics_el, |stage, el| {
+                let lyrics_shift = (vp_w * 0.14).max(28.0) * (1.0 - mobile_lyrics_t);
+                stage.child(
+                    div()
+                        .id("expanded-mobile-lyrics-layer")
+                        .absolute()
+                        .inset_0()
+                        .left(px(lyrics_shift))
+                        .opacity(mobile_lyrics_t)
+                        .flex()
+                        .flex_col()
+                        .child(el),
+                )
             })
             .into_any_element();
+    }
+
+    if tab != ExpandedTab::Lyrics {
+        handles.lyrics_topbar_hovered.set(false);
+        handles.lyrics_picker_open.set(false);
+        handles.karaoke_popover_open.set(false);
+        handles.karaoke_ytm_browser_open.set(false);
     }
 
     let right_body: AnyElement = match tab {
@@ -712,6 +736,7 @@ pub fn render_expanded(
             dur_ms,
             on_notify.clone(),
             scale,
+            false,
             window,
             cx,
         ),
@@ -781,6 +806,7 @@ pub fn render_expanded(
                     handles,
                     on_notify,
                     cover_size,
+                    seeker_color,
                     scale,
                 ))
             })
@@ -883,6 +909,7 @@ fn render_fullscreen_controls(
     handles: &ExpandedScrollHandles,
     on_notify: Rc<dyn Fn(&mut App) + 'static>,
     width: Pixels,
+    seeker_color: gpui::Rgba,
     scale: f32,
 ) -> AnyElement {
     let progress = (pos_ms as f32 / dur_ms.max(1) as f32).clamp(0.0, 1.0);
@@ -1057,7 +1084,7 @@ fn render_fullscreen_controls(
                                     div()
                                         .h_full()
                                         .w(relative(progress))
-                                        .bg(theme::accent_seeker()),
+                                        .bg(seeker_color),
                                 ),
                         )
                         .when(show_hover, |el| {
@@ -1071,7 +1098,7 @@ fn render_fullscreen_controls(
                                     .rounded(s(6.0, scale))
                                     .bg(theme::text_primary())
                                     .border_1()
-                                    .border_color(theme::accent_seeker()),
+                                    .border_color(seeker_color),
                             )
                             .when_some(tooltip_left, |el, left_px| {
                                 el.child(
@@ -1289,6 +1316,11 @@ fn fs_icon_btn(
             cx.stop_propagation();
             on_click(cx);
         });
+    let icon_color = if highlighted && !matches!(id, "fs-shuffle" | "fs-repeat") {
+        theme::text_primary()
+    } else {
+        theme::text_secondary()
+    };
     theme::apply_smooth_button_bg(
         btn,
         id,
@@ -1301,11 +1333,7 @@ fn fs_icon_btn(
             svg()
                 .path(icon_path)
                 .size(s(18.0, scale))
-                .text_color(if highlighted {
-                    theme::text_primary()
-                } else {
-                    theme::text_secondary()
-                }),
+                .text_color(icon_color),
         )
         .into_any_element()
 }
@@ -2159,6 +2187,7 @@ fn render_lyrics(
     dur_ms: u64,
     on_notify: Rc<dyn Fn(&mut App) + 'static>,
     scale: f32,
+    is_mobile: bool,
     window: &Window,
     cx: &App,
 ) -> AnyElement {
@@ -2173,8 +2202,28 @@ fn render_lyrics(
         reset_lyrics_viewport(handles);
     }
 
+    let loaded_source = match &state.lyrics {
+        LoadState::Loaded(data) => Some(data.source),
+        _ => None,
+    };
+
+    let vp_h_est = handles
+        .lyrics_viewport_bounds
+        .get()
+        .map(|b| f32::from(b.size.height))
+        .filter(|&h| h > 120.0)
+        .unwrap_or_else(|| {
+            let win_h = f32::from(window.viewport_size().height).max(400.0);
+            if is_mobile {
+                (win_h - sf(92.0, scale)).max(240.0)
+            } else {
+                (win_h - sf(160.0, scale)).max(240.0)
+            }
+        });
+    let popover_max_h = (vp_h_est - sf(72.0, scale)).max(sf(180.0, scale));
+
     if current_id.is_none() {
-        return div()
+        let placeholder = div()
             .size_full()
             .flex()
             .items_center()
@@ -2182,6 +2231,25 @@ fn render_lyrics(
             .text_size(s(16.0, scale))
             .text_color(theme::text_secondary())
             .child("Play a track to load synchronized lyrics.")
+            .into_any_element();
+        if !is_mobile {
+            return placeholder;
+        }
+        return div()
+            .size_full()
+            .relative()
+            .child(placeholder)
+            .child(render_lyrics_top_bar(
+                state_entity,
+                handles,
+                is_mobile,
+                false,
+                None,
+                popover_max_h,
+                on_notify,
+                scale,
+                cx,
+            ))
             .into_any_element();
     }
 
@@ -2205,7 +2273,7 @@ fn render_lyrics(
     let center = cfg.align == LyricsAlign::Center;
     let wave_elapsed = handles.wave_start.elapsed().as_secs_f32();
 
-    match &state.lyrics {
+    let body = match &state.lyrics {
         LoadState::Loading => div()
             .size_full()
             .flex()
@@ -2223,10 +2291,8 @@ fn render_lyrics(
             };
             let picker_open = handles.lyrics_picker_open.get();
             let picker_toggle_cell = handles.lyrics_picker_open.clone();
+            let karaoke_pop_reset = handles.karaoke_popover_open.clone();
             let notify_picker = on_notify.clone();
-            let attempts = state.lyrics_lookup_attempts.clone();
-            let title_input = handles.lyrics_title_input.clone();
-            let artist_input = handles.lyrics_artist_input.clone();
 
             div()
                 .size_full()
@@ -2296,7 +2362,11 @@ fn render_lyrics(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text_primary())
                                 .on_click(move |_, _, cx| {
-                                    picker_toggle_cell.set(!picker_toggle_cell.get());
+                                    let next = !picker_toggle_cell.get();
+                                    picker_toggle_cell.set(next);
+                                    if next {
+                                        karaoke_pop_reset.set(false);
+                                    }
                                     notify_picker(cx);
                                 })
                                 .child(if picker_open {
@@ -2318,13 +2388,12 @@ fn render_lyrics(
                     col.child(render_lyrics_library_picker(
                         "idle-lyrics-picker",
                         state_entity,
-                        &attempts,
+                        handles,
                         None,
-                        title_input.as_ref(),
-                        artist_input.as_ref(),
-                        handles.lyrics_picker_open.clone(),
+                        (popover_max_h * 0.72).max(sf(180.0, scale)),
                         on_notify.clone(),
                         scale,
+                        cx,
                     ))
                 })
                 .into_any_element()
@@ -2447,20 +2516,6 @@ fn render_lyrics(
             let content_for_btn = handles.lyric_line_content.clone();
             let resume_hovered = handles.resume_btn_hovered.get();
             let resume_hover_cell = handles.resume_btn_hovered.clone();
-            let karaoke_enabled = state.karaoke_settings.enabled;
-            let karaoke_method = state.karaoke_settings.method;
-            let karaoke_status = state.karaoke_status.clone();
-            let karaoke_badge = karaoke_status.badge_label();
-            let loaded_source = data.source;
-            let loaded_attempts = state.lyrics_lookup_attempts.clone();
-            let picker_open = handles.lyrics_picker_open.get();
-            let karaoke_popover_open = handles.karaoke_popover_open.get();
-            let picker_cell = handles.lyrics_picker_open.clone();
-            let karaoke_pop_cell = handles.karaoke_popover_open.clone();
-            let title_input = handles.lyrics_title_input.clone();
-            let artist_input = handles.lyrics_artist_input.clone();
-            let open_karaoke_settings = handles.on_open_karaoke_settings.clone();
-            let notify_corner = on_notify.clone();
             let show_resume_btn = manual_scrolled
                 && (data.sync_kind != SyncKind::Plain || cfg.auto_scroll_unsynced);
 
@@ -2756,56 +2811,60 @@ fn render_lyrics(
                             ),
                     )
                 })
-                .child(render_lyrics_top_right_controls(
-                    state_entity,
-                    karaoke_enabled,
-                    karaoke_method,
-                    &karaoke_status,
-                    karaoke_badge,
-                    loaded_source,
-                    &loaded_attempts,
-                    picker_open,
-                    karaoke_popover_open,
-                    picker_cell,
-                    karaoke_pop_cell,
-                    title_input.as_ref(),
-                    artist_input.as_ref(),
-                    open_karaoke_settings,
-                    notify_corner,
-                    scale,
-                ))
                 .child(scrollbar_el)
                 .into_any_element()
         }
-    }
+    };
+
+    div()
+        .size_full()
+        .relative()
+        .child(body)
+        .child(render_lyrics_top_bar(
+            state_entity,
+            handles,
+            is_mobile,
+            true,
+            loaded_source,
+            popover_max_h,
+            on_notify,
+            scale,
+            cx,
+        ))
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_lyrics_library_picker(
     id_prefix: &'static str,
     state_entity: &Entity<EchoState>,
-    attempts: &[(LyricsSource, LyricsSourceAttemptStatus)],
+    handles: &ExpandedScrollHandles,
     active_source: Option<LyricsSource>,
-    title_input: Option<&Entity<SearchInput>>,
-    artist_input: Option<&Entity<SearchInput>>,
-    picker_cell: Rc<Cell<bool>>,
+    max_h_px: f32,
     on_notify: Rc<dyn Fn(&mut App) + 'static>,
     scale: f32,
+    cx: &App,
 ) -> AnyElement {
-    let read_inputs = |cx: &App| -> (Option<String>, Option<String>) {
-        let t = title_input.map(|e| e.read(cx).value.trim().to_string());
-        let a = artist_input.map(|e| e.read(cx).value.trim().to_string());
-        (t, a)
-    };
+    let state = state_entity.read(cx);
+    let palette = state.ambient_palette;
+    let angle_deg = state.ambient_angle_deg;
+    let attempts = state.lyrics_lookup_attempts.clone();
+    let offset_ms = state.lyrics_settings.offset_ms;
+    let title_input = handles.lyrics_title_input.as_ref();
+    let artist_input = handles.lyrics_artist_input.as_ref();
+    let picker_cell = handles.lyrics_picker_open.clone();
+    let body_max_h = (max_h_px - sf(60.0, scale)).max(sf(120.0, scale));
 
     div()
         .id(SharedString::from(format!("{id_prefix}-card")))
         .occlude()
+        .relative()
+        .overflow_hidden()
         .w_full()
         .max_w(s(440.0, scale))
+        .max_h(px(max_h_px))
         .p(s(12.0, scale))
         .rounded(s(14.0, scale))
-        .bg(rgba(0x161922ea))
         .border_1()
         .border_color(theme::glass_rim_border())
         .shadow(vec![theme::glass_shadow(scale)])
@@ -2813,8 +2872,10 @@ fn render_lyrics_library_picker(
         .flex()
         .flex_col()
         .gap(s(10.0, scale))
+        .child(theme::floating_glass_layers(palette, angle_deg, s(14.0, scale)))
         .child(
             div()
+                .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -2848,424 +2909,677 @@ fn render_lyrics_library_picker(
         )
         .child(
             div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(s(6.0, scale))
-                .child({
-                    let st = state_entity.clone();
-                    let t_in = title_input.cloned();
-                    let a_in = artist_input.cloned();
-                    let btn = div()
-                        .id(SharedString::from(format!("{id_prefix}-try-all")))
-                        .px(s(10.0, scale))
-                        .py(s(5.0, scale))
-                        .rounded(s(10.0, scale))
-                        .border_1()
-                        .border_color(theme::glass_rim_border())
-                        .cursor_pointer()
-                        .text_size(s(11.5, scale))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text_primary())
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            let t = t_in.as_ref().map(|e| e.read(cx).value.trim().to_string());
-                            let a = a_in.as_ref().map(|e| e.read(cx).value.trim().to_string());
-                            st.update(cx, |s, cx| s.fetch_lyrics_custom(None, t, a, cx));
-                        })
-                        .child("Try All");
-                    theme::apply_smooth_hover(
-                        btn,
-                        SharedString::from(format!("{id_prefix}-try-all")),
-                        theme::active_pill(),
-                        theme::glass_surface_hover(),
-                    )
+                .id(SharedString::from(format!("{id_prefix}-scroll")))
+                .w_full()
+                .min_h_0()
+                .max_h(px(body_max_h))
+                .overflow_y_scroll()
+                .on_scroll_wheel(|_, window, _| {
+                    window.refresh();
                 })
-                .children(LyricsSource::all().into_iter().map(|src| {
-                    let is_active = active_source == Some(src);
-                    let status_suffix = attempts
-                        .iter()
-                        .find(|(s, _)| *s == src)
-                        .map(|(_, st)| match st {
-                            LyricsSourceAttemptStatus::Found => " • Found",
-                            LyricsSourceAttemptStatus::NotFound => " • No match",
-                            LyricsSourceAttemptStatus::Error(_) => " • Error",
-                            LyricsSourceAttemptStatus::Skipped => " • Off",
+                .pr(s(4.0, scale))
+                .flex()
+                .flex_col()
+                .gap(s(10.0, scale))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(s(6.0, scale))
+                        .child({
+                            let st = state_entity.clone();
+                            let t_in = title_input.cloned();
+                            let a_in = artist_input.cloned();
+                            let btn = div()
+                                .id(SharedString::from(format!("{id_prefix}-try-all")))
+                                .px(s(10.0, scale))
+                                .py(s(5.0, scale))
+                                .rounded(s(10.0, scale))
+                                .border_1()
+                                .border_color(theme::glass_rim_border())
+                                .cursor_pointer()
+                                .text_size(s(11.5, scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let t = t_in
+                                        .as_ref()
+                                        .map(|e| e.read(cx).value.trim().to_string());
+                                    let a = a_in
+                                        .as_ref()
+                                        .map(|e| e.read(cx).value.trim().to_string());
+                                    st.update(cx, |s, cx| s.fetch_lyrics_custom(None, t, a, cx));
+                                })
+                                .child("Try All");
+                            theme::apply_smooth_hover(
+                                btn,
+                                SharedString::from(format!("{id_prefix}-try-all")),
+                                theme::active_pill(),
+                                theme::glass_surface_hover(),
+                            )
                         })
-                        .unwrap_or("");
+                        .children(LyricsSource::all().into_iter().map(|src| {
+                            let is_active = active_source == Some(src);
+                            let status_suffix = attempts
+                                .iter()
+                                .find(|(s, _)| *s == src)
+                                .map(|(_, st)| match st {
+                                    LyricsSourceAttemptStatus::Found => " • Found",
+                                    LyricsSourceAttemptStatus::NotFound => " • No match",
+                                    LyricsSourceAttemptStatus::Error(_) => " • Error",
+                                    LyricsSourceAttemptStatus::Skipped => " • Off",
+                                })
+                                .unwrap_or("");
+                            let st = state_entity.clone();
+                            let t_in = title_input.cloned();
+                            let a_in = artist_input.cloned();
+                            let close_cell = picker_cell.clone();
+                            let id = SharedString::from(format!("{id_prefix}-src-{src:?}"));
+                            let btn = div()
+                                .id(id.clone())
+                                .px(s(10.0, scale))
+                                .py(s(5.0, scale))
+                                .rounded(s(10.0, scale))
+                                .border_1()
+                                .border_color(if is_active {
+                                    theme::glass_rim_border()
+                                } else {
+                                    theme::glass_border()
+                                })
+                                .cursor_pointer()
+                                .text_size(s(11.5, scale))
+                                .text_color(theme::text_primary())
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let t = t_in
+                                        .as_ref()
+                                        .map(|e| e.read(cx).value.trim().to_string());
+                                    let a = a_in
+                                        .as_ref()
+                                        .map(|e| e.read(cx).value.trim().to_string());
+                                    close_cell.set(false);
+                                    st.update(cx, |s, cx| {
+                                        s.fetch_lyrics_custom(Some(src), t, a, cx)
+                                    });
+                                })
+                                .child(format!("{}{status_suffix}", src.display_name()));
+                            theme::apply_smooth_button_bg(
+                                btn,
+                                id,
+                                is_active,
+                                theme::glass_surface(),
+                                theme::active_pill(),
+                                theme::glass_surface_hover(),
+                            )
+                        })),
+                )
+                .when_some(title_input.zip(artist_input), |col, (t_ent, a_ent)| {
                     let st = state_entity.clone();
-                    let t_in = title_input.cloned();
-                    let a_in = artist_input.cloned();
-                    let close_cell = picker_cell.clone();
-                    let id = SharedString::from(format!("{id_prefix}-src-{src:?}"));
-                    let btn = div()
-                        .id(id.clone())
-                        .px(s(10.0, scale))
-                        .py(s(5.0, scale))
-                        .rounded(s(10.0, scale))
-                        .border_1()
-                        .border_color(if is_active {
-                            theme::glass_rim_border()
-                        } else {
-                            theme::glass_border()
-                        })
-                        .cursor_pointer()
-                        .text_size(s(11.5, scale))
-                        .text_color(theme::text_primary())
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            let t = t_in.as_ref().map(|e| e.read(cx).value.trim().to_string());
-                            let a = a_in.as_ref().map(|e| e.read(cx).value.trim().to_string());
-                            close_cell.set(false);
-                            st.update(cx, |s, cx| s.fetch_lyrics_custom(Some(src), t, a, cx));
-                        })
-                        .child(format!("{}{status_suffix}", src.display_name()));
-                    theme::apply_smooth_button_bg(
-                        btn,
-                        id,
-                        is_active,
-                        theme::glass_surface(),
-                        theme::active_pill(),
-                        theme::glass_surface_hover(),
-                    )
-                })),
-        )
-        .when_some(title_input.zip(artist_input), |col, (t_ent, a_ent)| {
-            let st = state_entity.clone();
-            let t_ent_btn = t_ent.clone();
-            let a_ent_btn = a_ent.clone();
-            let _ = read_inputs;
-            col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(s(6.0, scale))
-                    .child(
-                        div()
-                            .text_size(s(11.0, scale))
-                            .text_color(theme::text_muted())
-                            .child("Custom title / artist override:"),
-                    )
-                    .child(
+                    let t_ent_btn = t_ent.clone();
+                    let a_ent_btn = a_ent.clone();
+                    col.child(
                         div()
                             .flex()
-                            .flex_row()
-                            .items_center()
+                            .flex_col()
                             .gap(s(6.0, scale))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .px(s(8.0, scale))
-                                    .py(s(5.0, scale))
-                                    .rounded(s(8.0, scale))
-                                    .bg(theme::glass_surface())
-                                    .border_1()
-                                    .border_color(theme::glass_border())
-                                    .child(t_ent.clone()),
+                                    .text_size(s(11.0, scale))
+                                    .text_color(theme::text_muted())
+                                    .child("Custom title / artist override:"),
                             )
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .px(s(8.0, scale))
-                                    .py(s(5.0, scale))
-                                    .rounded(s(8.0, scale))
-                                    .bg(theme::glass_surface())
-                                    .border_1()
-                                    .border_color(theme::glass_border())
-                                    .child(a_ent.clone()),
-                            )
-                            .child({
-                                let id = SharedString::from(format!("{id_prefix}-custom-go"));
-                                let btn = div()
-                                    .id(id.clone())
-                                    .px(s(10.0, scale))
-                                    .py(s(6.0, scale))
-                                    .rounded(s(8.0, scale))
-                                    .border_1()
-                                    .border_color(theme::glass_rim_border())
-                                    .cursor_pointer()
-                                    .text_size(s(11.5, scale))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_primary())
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        let t = Some(t_ent_btn.read(cx).value.trim().to_string());
-                                        let a = Some(a_ent_btn.read(cx).value.trim().to_string());
-                                        st.update(cx, |s, cx| {
-                                            s.fetch_lyrics_custom(None, t, a, cx);
-                                        });
-                                    })
-                                    .child("Search");
-                                theme::apply_smooth_hover(
-                                    btn,
-                                    id,
-                                    theme::active_pill(),
-                                    theme::glass_surface_hover(),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(s(6.0, scale))
+                                    .child(div().flex_1().min_w_0().child(t_ent.clone()))
+                                    .child(div().flex_1().min_w_0().child(a_ent.clone()))
+                                    .child({
+                                        let id = SharedString::from(format!("{id_prefix}-custom-go"));
+                                        let btn = div()
+                                            .id(id.clone())
+                                            .flex_none()
+                                            .px(s(10.0, scale))
+                                            .py(s(6.0, scale))
+                                            .rounded(s(8.0, scale))
+                                            .border_1()
+                                            .border_color(theme::glass_rim_border())
+                                            .cursor_pointer()
+                                            .text_size(s(11.5, scale))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                let t = Some(
+                                                    t_ent_btn.read(cx).value.trim().to_string(),
+                                                );
+                                                let a = Some(
+                                                    a_ent_btn.read(cx).value.trim().to_string(),
+                                                );
+                                                st.update(cx, |s, cx| {
+                                                    s.fetch_lyrics_custom(None, t, a, cx);
+                                                });
+                                            })
+                                            .child("Search");
+                                        theme::apply_smooth_hover(
+                                            btn,
+                                            id,
+                                            theme::active_pill(),
+                                            theme::glass_surface_hover(),
+                                        )
+                                    }),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(s(6.0, scale))
+                        .pt(s(4.0, scale))
+                        .border_t_1()
+                        .border_color(theme::glass_border())
+                        .child(
+                            div()
+                                .text_size(s(11.5, scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_secondary())
+                                .child("Sync Offset"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(s(6.0, scale))
+                                .child({
+                                    let st = state_entity.clone();
+                                    let id = SharedString::from(format!("{id_prefix}-off-minus"));
+                                    let btn = div()
+                                        .id(id.clone())
+                                        .px(s(8.0, scale))
+                                        .py(s(4.0, scale))
+                                        .rounded(s(8.0, scale))
+                                        .border_1()
+                                        .border_color(theme::glass_border())
+                                        .cursor_pointer()
+                                        .text_size(s(11.0, scale))
+                                        .text_color(theme::text_primary())
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            st.update(cx, |s, cx| {
+                                                s.update_lyrics_settings(
+                                                    |c| {
+                                                        c.offset_ms =
+                                                            (c.offset_ms - 250).clamp(-2000, 2000)
+                                                    },
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .child("-0.25s");
+                                    theme::apply_smooth_hover(
+                                        btn,
+                                        id,
+                                        theme::glass_surface(),
+                                        theme::glass_surface_hover(),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .min_w(s(48.0, scale))
+                                        .text_center()
+                                        .text_size(s(11.5, scale))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_primary())
+                                        .child(format!("{:+.2}s", offset_ms as f64 / 1000.0)),
                                 )
-                            }),
-                    ),
-            )
-        })
+                                .child({
+                                    let st = state_entity.clone();
+                                    let id = SharedString::from(format!("{id_prefix}-off-plus"));
+                                    let btn = div()
+                                        .id(id.clone())
+                                        .px(s(8.0, scale))
+                                        .py(s(4.0, scale))
+                                        .rounded(s(8.0, scale))
+                                        .border_1()
+                                        .border_color(theme::glass_border())
+                                        .cursor_pointer()
+                                        .text_size(s(11.0, scale))
+                                        .text_color(theme::text_primary())
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            st.update(cx, |s, cx| {
+                                                s.update_lyrics_settings(
+                                                    |c| {
+                                                        c.offset_ms =
+                                                            (c.offset_ms + 250).clamp(-2000, 2000)
+                                                    },
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .child("+0.25s");
+                                    theme::apply_smooth_hover(
+                                        btn,
+                                        id,
+                                        theme::glass_surface(),
+                                        theme::glass_surface_hover(),
+                                    )
+                                })
+                                .when(offset_ms != 0, |row| {
+                                    let st = state_entity.clone();
+                                    let id = SharedString::from(format!("{id_prefix}-off-reset"));
+                                    let btn = div()
+                                        .id(id.clone())
+                                        .px(s(7.0, scale))
+                                        .py(s(4.0, scale))
+                                        .rounded(s(8.0, scale))
+                                        .border_1()
+                                        .border_color(theme::glass_border())
+                                        .cursor_pointer()
+                                        .text_size(s(11.0, scale))
+                                        .text_color(theme::text_muted())
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            st.update(cx, |s, cx| {
+                                                s.update_lyrics_settings(|c| c.offset_ms = 0, cx);
+                                            });
+                                        })
+                                        .child("0s");
+                                    row.child(theme::apply_smooth_hover(
+                                        btn,
+                                        id,
+                                        theme::glass_surface(),
+                                        theme::glass_surface_hover(),
+                                    ))
+                                }),
+                        ),
+                ),
+        )
         .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_lyrics_top_right_controls(
+fn render_lyrics_top_bar(
     state_entity: &Entity<EchoState>,
-    karaoke_enabled: bool,
-    karaoke_method: KaraokeMethod,
-    karaoke_status: &KaraokeRuntimeStatus,
-    karaoke_badge: Option<String>,
-    loaded_source: LyricsSource,
-    loaded_attempts: &[(LyricsSource, LyricsSourceAttemptStatus)],
-    picker_open: bool,
-    karaoke_popover_open: bool,
-    picker_cell: Rc<Cell<bool>>,
-    karaoke_pop_cell: Rc<Cell<bool>>,
-    title_input: Option<&Entity<SearchInput>>,
-    artist_input: Option<&Entity<SearchInput>>,
-    open_karaoke_settings: Option<OpenSettingsFn>,
+    handles: &ExpandedScrollHandles,
+    is_mobile: bool,
+    has_track: bool,
+    loaded_source: Option<LyricsSource>,
+    popover_max_h: f32,
     on_notify: Rc<dyn Fn(&mut App) + 'static>,
     scale: f32,
+    cx: &App,
 ) -> AnyElement {
-    let picker_toggle_cell = picker_cell.clone();
-    let pop_toggle_cell = karaoke_pop_cell.clone();
-    let pop_for_mic_rmb = karaoke_pop_cell.clone();
-    let picker_for_mic = picker_cell.clone();
+    let state = state_entity.read(cx);
+    let karaoke_enabled = state.karaoke_settings.enabled;
+    let karaoke_badge = state.karaoke_status.badge_label();
+    let picker_open = handles.lyrics_picker_open.get();
+    let karaoke_popover_open = handles.karaoke_popover_open.get();
+    let topbar_hovered = handles.lyrics_topbar_hovered.get();
+    let any_btn_hovered = (is_mobile && motion::is_hovered("expanded-mobile-lyrics-back"))
+        || (has_track && motion::is_hovered("lyrics-source-refresh-btn"))
+        || (has_track && karaoke_badge.is_some() && motion::is_hovered("lyrics-karaoke-status-pill"))
+        || (has_track && motion::is_hovered("lyrics-karaoke-toggle"));
+    let show_topbar = topbar_hovered || any_btn_hovered || picker_open || karaoke_popover_open;
+    let topbar_op = motion::transition_delayed(
+        "expanded-lyrics-topbar-op",
+        show_topbar,
+        if show_topbar { 0.0 } else { 1000.0 },
+        if show_topbar { 150.0 } else { 240.0 },
+    )
+    .clamp(0.0, 1.0);
+
+    let topbar_hover_cell = handles.lyrics_topbar_hovered.clone();
+    let notify_topbar_hover = on_notify.clone();
+
+    let back_flag = handles.mobile_lyrics_open.clone();
+    let back_hover_reset = handles.lyrics_topbar_hovered.clone();
+    let back_picker_reset = handles.lyrics_picker_open.clone();
+    let back_pop_reset = handles.karaoke_popover_open.clone();
+    let back_ytm_reset = handles.karaoke_ytm_browser_open.clone();
+    let notify_back = on_notify.clone();
+    let st_back = state_entity.clone();
+
+    let picker_toggle_cell = handles.lyrics_picker_open.clone();
+    let pop_toggle_cell = handles.karaoke_popover_open.clone();
+    let pop_for_picker = handles.karaoke_popover_open.clone();
+    let pop_for_mic_rmb = handles.karaoke_popover_open.clone();
+    let picker_for_pill = handles.lyrics_picker_open.clone();
+    let picker_for_mic = handles.lyrics_picker_open.clone();
     let notify_picker_btn = on_notify.clone();
     let notify_pop_pill = on_notify.clone();
     let notify_mic_rmb = on_notify.clone();
     let karaoke_entity_toggle = state_entity.clone();
-    let source_label = loaded_source.display_name();
+
+    let source_label = loaded_source.map(|s| s.display_name()).unwrap_or("Lyrics");
+    let source_tip = loaded_source
+        .map(|s| format!("Lyrics: {} • Switch library or adjust offset", s.display_name()))
+        .unwrap_or_else(|| "Lyrics libraries & sync offset".to_string());
 
     div()
+        .id("lyrics-topbar-zone")
         .absolute()
-        .top(s(12.0, scale))
-        .right(s(22.0, scale))
+        .top_0()
+        .left_0()
+        .right_0()
+        .px(s(16.0, scale))
+        .pt(s(12.0, scale))
+        .pb(s(10.0, scale))
         .flex()
         .flex_col()
-        .items_end()
         .gap(s(8.0, scale))
+        .on_hover(move |hovered, _, cx| {
+            if topbar_hover_cell.replace(*hovered) != *hovered {
+                notify_topbar_hover(cx);
+            }
+        })
         .child(
             div()
+                .id("lyrics-topbar-controls-row")
+                .w_full()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(s(6.0, scale))
-                .child({
+                .justify_between()
+                .gap(s(8.0, scale))
+                .opacity(topbar_op)
+                .child(div().flex().flex_row().items_center().when(is_mobile, |left| {
                     let btn = div()
-                        .id("lyrics-source-refresh-btn")
-                        .occlude()
-                        .h(s(34.0, scale))
-                        .px(s(10.0, scale))
+                        .id("expanded-mobile-lyrics-back")
+                        .size(s(34.0, scale))
                         .rounded(s(17.0, scale))
                         .border_1()
-                        .border_color(if picker_open {
-                            theme::glass_rim_border()
-                        } else {
-                            theme::glass_border()
-                        })
-                        .shadow(vec![theme::subtle_nav_shadow(scale)])
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(s(5.0, scale))
-                        .tooltip(move |_, cx| {
-                            theme::TooltipPill::build(
-                                format!("Lyrics: {source_label} • Switch library or refresh"),
-                                scale,
-                                cx,
-                            )
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            let next = !picker_toggle_cell.get();
-                            picker_toggle_cell.set(next);
-                            if next {
-                                karaoke_pop_cell.set(false);
-                            }
-                            notify_picker_btn(cx);
-                        });
-                    theme::apply_smooth_button_bg(
-                        btn,
-                        "lyrics-source-refresh-btn",
-                        picker_open,
-                        theme::glass_surface(),
-                        theme::active_pill(),
-                        theme::glass_surface_hover(),
-                    )
-                    .child(
-                        svg()
-                            .path("icons/lyrics.svg")
-                            .size(s(14.0, scale))
-                            .text_color(theme::text_secondary()),
-                    )
-                    .child(
-                        div()
-                            .text_size(s(11.0, scale))
-                            .text_color(theme::text_secondary())
-                            .child(source_label),
-                    )
-                })
-                .when_some(karaoke_badge, |row, badge| {
-                    let pop_cell = pop_toggle_cell.clone();
-                    let p_cell = picker_cell.clone();
-                    let n_pill = notify_pop_pill.clone();
-                    row.child({
-                        let pill = div()
-                            .id("lyrics-karaoke-status-pill")
-                            .occlude()
-                            .h(s(34.0, scale))
-                            .px(s(10.0, scale))
-                            .rounded(s(17.0, scale))
-                            .border_1()
-                            .border_color(theme::glass_rim_border())
-                            .shadow(vec![theme::subtle_nav_shadow(scale)])
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .tooltip(move |_, cx| {
-                                theme::TooltipPill::build(
-                                    "Click to switch Karaoke vocal-removal method",
-                                    scale,
-                                    cx,
-                                )
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                let next = !pop_cell.get();
-                                pop_cell.set(next);
-                                if next {
-                                    p_cell.set(false);
-                                }
-                                n_pill(cx);
-                            })
-                            .child(
-                                div()
-                                    .text_size(s(11.0, scale))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::text_primary())
-                                    .child(badge),
-                            );
-                        theme::apply_smooth_button_bg(
-                            pill,
-                            "lyrics-karaoke-status-pill",
-                            karaoke_popover_open,
-                            theme::glass_surface(),
-                            theme::active_pill(),
-                            theme::glass_surface_hover(),
-                        )
-                    })
-                })
-                .child({
-                    let btn = div()
-                        .id("lyrics-karaoke-toggle")
-                        .occlude()
-                        .size(s(36.0, scale))
-                        .rounded(s(18.0, scale))
-                        .border_1()
-                        .border_color(if karaoke_enabled {
-                            theme::glass_rim_border()
-                        } else {
-                            theme::glass_border()
-                        })
+                        .border_color(theme::glass_border())
                         .shadow(vec![theme::subtle_nav_shadow(scale)])
                         .cursor_pointer()
                         .flex()
                         .items_center()
                         .justify_center()
                         .tooltip(move |_, cx| {
-                            theme::TooltipPill::build(
-                                if karaoke_enabled {
-                                    "Karaoke On (Right-click for methods)"
-                                } else {
-                                    "Karaoke Off (Right-click for methods)"
-                                },
-                                scale,
-                                cx,
-                            )
+                            theme::TooltipPill::build("Back to track view", scale, cx)
                         })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
-                            cx.stop_propagation();
-                            let next = !pop_for_mic_rmb.get();
-                            pop_for_mic_rmb.set(next);
-                            if next {
-                                picker_for_mic.set(false);
-                            }
-                            notify_mic_rmb(cx);
-                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
-                            karaoke_entity_toggle.update(cx, |s, cx| s.toggle_karaoke(cx));
-                        });
-                    theme::apply_smooth_button_bg(
+                            back_flag.set(false);
+                            back_hover_reset.set(false);
+                            back_picker_reset.set(false);
+                            back_pop_reset.set(false);
+                            back_ytm_reset.set(false);
+                            st_back.update(cx, |s, cx| {
+                                s.open_expanded_tab(ExpandedTab::UpNext, cx);
+                            });
+                            notify_back(cx);
+                        })
+                        .child(
+                            svg()
+                                .path("icons/chevron-left.svg")
+                                .size(s(16.0, scale))
+                                .text_color(theme::text_primary()),
+                        );
+                    left.child(theme::apply_smooth_hover(
                         btn,
-                        "lyrics-karaoke-toggle",
-                        karaoke_enabled,
+                        "expanded-mobile-lyrics-back",
                         theme::glass_surface(),
-                        theme::active_pill(),
                         theme::glass_surface_hover(),
-                    )
-                    .child(
-                        svg()
-                            .path("icons/mic.svg")
-                            .size(s(17.0, scale))
-                            .text_color(if karaoke_enabled {
-                                theme::text_primary()
-                            } else {
-                                theme::text_secondary()
+                    ))
+                }))
+                .when(has_track, |row| {
+                    row.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(s(6.0, scale))
+                            .child({
+                                let tip = source_tip.clone();
+                                let btn = div()
+                                    .id("lyrics-source-refresh-btn")
+                                    .h(s(34.0, scale))
+                                    .px(s(10.0, scale))
+                                    .rounded(s(17.0, scale))
+                                    .border_1()
+                                    .border_color(if picker_open {
+                                        theme::glass_rim_border()
+                                    } else {
+                                        theme::glass_border()
+                                    })
+                                    .shadow(vec![theme::subtle_nav_shadow(scale)])
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(s(5.0, scale))
+                                    .tooltip(move |_, cx| {
+                                        theme::TooltipPill::build(tip.clone(), scale, cx)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let next = !picker_toggle_cell.get();
+                                        picker_toggle_cell.set(next);
+                                        if next {
+                                            pop_for_picker.set(false);
+                                        }
+                                        notify_picker_btn(cx);
+                                    });
+                                theme::apply_smooth_button_bg(
+                                    btn,
+                                    "lyrics-source-refresh-btn",
+                                    picker_open,
+                                    theme::glass_surface(),
+                                    theme::active_pill(),
+                                    theme::glass_surface_hover(),
+                                )
+                                .child(
+                                    svg()
+                                        .path("icons/lyrics.svg")
+                                        .size(s(14.0, scale))
+                                        .text_color(theme::text_secondary()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(s(11.0, scale))
+                                        .text_color(theme::text_secondary())
+                                        .child(source_label),
+                                )
+                            })
+                            .when_some(karaoke_badge, |r, badge| {
+                                let pop_cell = pop_toggle_cell.clone();
+                                let p_cell = picker_for_pill.clone();
+                                let n_pill = notify_pop_pill.clone();
+                                r.child({
+                                    let pill = div()
+                                        .id("lyrics-karaoke-status-pill")
+                                        .h(s(34.0, scale))
+                                        .px(s(10.0, scale))
+                                        .rounded(s(17.0, scale))
+                                        .border_1()
+                                        .border_color(theme::glass_rim_border())
+                                        .shadow(vec![theme::subtle_nav_shadow(scale)])
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .tooltip(move |_, cx| {
+                                            theme::TooltipPill::build(
+                                                "Click to switch Karaoke vocal-removal method",
+                                                scale,
+                                                cx,
+                                            )
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            let next = !pop_cell.get();
+                                            pop_cell.set(next);
+                                            if next {
+                                                p_cell.set(false);
+                                            }
+                                            n_pill(cx);
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(s(11.0, scale))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::text_primary())
+                                                .child(badge),
+                                        );
+                                    theme::apply_smooth_button_bg(
+                                        pill,
+                                        "lyrics-karaoke-status-pill",
+                                        karaoke_popover_open,
+                                        theme::glass_surface(),
+                                        theme::active_pill(),
+                                        theme::glass_surface_hover(),
+                                    )
+                                })
+                            })
+                            .child({
+                                let btn = div()
+                                    .id("lyrics-karaoke-toggle")
+                                    .size(s(34.0, scale))
+                                    .rounded(s(17.0, scale))
+                                    .border_1()
+                                    .border_color(if karaoke_enabled {
+                                        theme::glass_rim_border()
+                                    } else {
+                                        theme::glass_border()
+                                    })
+                                    .shadow(vec![theme::subtle_nav_shadow(scale)])
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(move |_, cx| {
+                                        theme::TooltipPill::build(
+                                            if karaoke_enabled {
+                                                "Karaoke On (Right-click for methods)"
+                                            } else {
+                                                "Karaoke Off (Right-click for methods)"
+                                            },
+                                            scale,
+                                            cx,
+                                        )
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let next = !pop_for_mic_rmb.get();
+                                        pop_for_mic_rmb.set(next);
+                                        if next {
+                                            picker_for_mic.set(false);
+                                        }
+                                        notify_mic_rmb(cx);
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        karaoke_entity_toggle
+                                            .update(cx, |s, cx| s.toggle_karaoke(cx));
+                                    });
+                                theme::apply_smooth_button_bg(
+                                    btn,
+                                    "lyrics-karaoke-toggle",
+                                    karaoke_enabled,
+                                    theme::glass_surface(),
+                                    theme::active_pill(),
+                                    theme::glass_surface_hover(),
+                                )
+                                .child(
+                                    svg()
+                                        .path("icons/mic.svg")
+                                        .size(s(16.0, scale))
+                                        .text_color(if karaoke_enabled {
+                                            theme::text_primary()
+                                        } else {
+                                            theme::text_secondary()
+                                        }),
+                                )
                             }),
                     )
                 }),
         )
-        .when(picker_open, |col| {
-            col.child(render_lyrics_library_picker(
-                "loaded-lyrics-picker",
-                state_entity,
-                loaded_attempts,
-                Some(loaded_source),
-                title_input,
-                artist_input,
-                picker_cell.clone(),
-                on_notify.clone(),
-                scale,
-            ))
+        .when(has_track && picker_open && loaded_source.is_some(), |col| {
+            col.child(
+                div().w_full().flex().justify_end().child(
+                    render_lyrics_library_picker(
+                        "loaded-lyrics-picker",
+                        state_entity,
+                        handles,
+                        loaded_source,
+                        popover_max_h,
+                        on_notify.clone(),
+                        scale,
+                        cx,
+                    ),
+                ),
+            )
         })
-        .when(karaoke_popover_open, |col| {
-            col.child(render_karaoke_quick_popover(
-                state_entity,
-                karaoke_method,
-                karaoke_status,
-                pop_toggle_cell.clone(),
-                open_karaoke_settings.clone(),
-                on_notify.clone(),
-                scale,
-            ))
+        .when(has_track && karaoke_popover_open, |col| {
+            col.child(
+                div().w_full().flex().justify_end().child(
+                    render_karaoke_quick_popover(
+                        state_entity,
+                        handles,
+                        popover_max_h,
+                        on_notify.clone(),
+                        scale,
+                        cx,
+                    ),
+                ),
+            )
         })
         .into_any_element()
 }
 
 fn render_karaoke_quick_popover(
     state_entity: &Entity<EchoState>,
-    active_method: KaraokeMethod,
-    status: &KaraokeRuntimeStatus,
-    pop_cell: Rc<Cell<bool>>,
-    open_karaoke_settings: Option<OpenSettingsFn>,
+    handles: &ExpandedScrollHandles,
+    max_h_px: f32,
     on_notify: Rc<dyn Fn(&mut App) + 'static>,
     scale: f32,
+    cx: &App,
 ) -> AnyElement {
+    let state = state_entity.read(cx);
+    let palette = state.ambient_palette;
+    let angle_deg = state.ambient_angle_deg;
+    let active_method = state.karaoke_settings.method;
+    let status = &state.karaoke_status;
+    let ytm_candidates = state.ytm_instrumental_candidates.clone();
+    let ytm_browse_loading = state.ytm_browse_loading;
+    let orig_dur = state.current_track().map(|t| t.duration_secs).unwrap_or(0);
+    let ytm_matched_id = match status {
+        KaraokeRuntimeStatus::YtmMatched { matched, .. } => Some(matched.id.clone()),
+        _ => None,
+    };
+
+    let pop_cell = handles.karaoke_popover_open.clone();
+    let browser_open = handles.karaoke_ytm_browser_open.get();
+    let browser_cell = handles.karaoke_ytm_browser_open.clone();
+    let ytm_input = handles.ytm_search_input.clone();
+    let open_karaoke_settings = handles.on_open_karaoke_settings.clone();
+    let body_max_h = (max_h_px - sf(60.0, scale)).max(sf(120.0, scale));
+
     let status_detail = match status {
         KaraokeRuntimeStatus::Off => "Karaoke vocal removal is off.".to_string(),
         KaraokeRuntimeStatus::DspActive(m) => format!("Active: {}", m.display_name()),
-        KaraokeRuntimeStatus::SearchingYtm => "Searching YouTube Music for instrumental...".to_string(),
+        KaraokeRuntimeStatus::SearchingYtm => {
+            "Searching YouTube Music for instrumental...".to_string()
+        }
         KaraokeRuntimeStatus::YtmMatched { matched, .. } => {
             format!("Playing YTM instrumental: {}", matched.title)
         }
@@ -3297,10 +3611,13 @@ fn render_karaoke_quick_popover(
     div()
         .id("karaoke-quick-popover")
         .occlude()
-        .w(s(280.0, scale))
+        .relative()
+        .overflow_hidden()
+        .w_full()
+        .max_w(s(320.0, scale))
+        .max_h(px(max_h_px))
         .p(s(12.0, scale))
         .rounded(s(14.0, scale))
-        .bg(rgba(0x161922ea))
         .border_1()
         .border_color(theme::glass_rim_border())
         .shadow(vec![theme::glass_shadow(scale)])
@@ -3308,125 +3625,375 @@ fn render_karaoke_quick_popover(
         .flex()
         .flex_col()
         .gap(s(8.0, scale))
+        .child(theme::floating_glass_layers(palette, angle_deg, s(14.0, scale)))
         .child(
             div()
-                .text_size(s(12.5, scale))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text_primary())
-                .child("Vocal Removal Method"),
-        )
-        .children(KaraokeMethod::all().into_iter().map(|method| {
-            let active = method == active_method;
-            let st = state_entity.clone();
-            let id = SharedString::from(format!("karaoke-pop-m-{method:?}"));
-            let btn = div()
-                .id(id.clone())
-                .w_full()
-                .px(s(10.0, scale))
-                .py(s(7.0, scale))
-                .rounded(s(10.0, scale))
-                .border_1()
-                .border_color(if active {
-                    theme::glass_rim_border()
-                } else {
-                    theme::glass_border()
-                })
-                .cursor_pointer()
+                .flex_none()
                 .flex()
-                .flex_col()
-                .gap(s(2.0, scale))
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    st.update(cx, |s, cx| s.set_karaoke_method(method, cx));
-                })
+                .flex_row()
+                .items_center()
+                .justify_between()
                 .child(
                     div()
-                        .text_size(s(12.0, scale))
+                        .text_size(s(12.5, scale))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text_primary())
-                        .child(method.display_name()),
+                        .child("Vocal Removal Method"),
                 )
-                .child(
+                .child({
+                    let close_pop = pop_cell.clone();
+                    let close_notify = on_notify.clone();
                     div()
-                        .text_size(s(10.5, scale))
-                        .text_color(theme::text_muted())
-                        .child(method.description()),
-                );
-            theme::apply_smooth_button_bg(
-                btn,
-                id,
-                active,
-                theme::glass_surface(),
-                theme::active_pill(),
-                theme::glass_surface_hover(),
-            )
-        }))
+                        .id("karaoke-pop-close")
+                        .px(s(8.0, scale))
+                        .py(s(3.0, scale))
+                        .rounded(s(8.0, scale))
+                        .bg(theme::glass_surface())
+                        .cursor_pointer()
+                        .text_size(s(11.0, scale))
+                        .text_color(theme::text_secondary())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            close_pop.set(false);
+                            close_notify(cx);
+                        })
+                        .child("Close")
+                }),
+        )
         .child(
             div()
-                .text_size(s(11.0, scale))
-                .text_color(theme::text_secondary())
-                .child(status_detail),
+                .id("karaoke-popover-scroll")
+                .w_full()
+                .min_h_0()
+                .max_h(px(body_max_h))
+                .overflow_y_scroll()
+                .on_scroll_wheel(|_, window, _| {
+                    window.refresh();
+                })
+                .pr(s(4.0, scale))
+                .flex()
+                .flex_col()
+                .gap(s(8.0, scale))
+                .children(KaraokeMethod::all().into_iter().map(|method| {
+                    let active = method == active_method;
+                    let st = state_entity.clone();
+                    let id = SharedString::from(format!("karaoke-pop-m-{method:?}"));
+                    let btn = div()
+                        .id(id.clone())
+                        .w_full()
+                        .px(s(10.0, scale))
+                        .py(s(7.0, scale))
+                        .rounded(s(10.0, scale))
+                        .border_1()
+                        .border_color(if active {
+                            theme::glass_rim_border()
+                        } else {
+                            theme::glass_border()
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap(s(2.0, scale))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            st.update(cx, |s, cx| s.set_karaoke_method(method, cx));
+                        })
+                        .child(
+                            div()
+                                .text_size(s(12.0, scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child(method.display_name()),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(s(10.5, scale))
+                                .text_color(theme::text_muted())
+                                .child(method.description()),
+                        );
+                    theme::apply_smooth_button_bg(
+                        btn,
+                        id,
+                        active,
+                        theme::glass_surface(),
+                        theme::active_pill(),
+                        theme::glass_surface_hover(),
+                    )
+                }))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(s(11.0, scale))
+                        .text_color(theme::text_secondary())
+                        .child(status_detail),
+                )
+                .when(show_download_ai, |col| {
+                    let st = state_entity.clone();
+                    col.child({
+                        let btn = div()
+                            .id("karaoke-pop-dl-ai")
+                            .w_full()
+                            .py(s(6.0, scale))
+                            .rounded(s(10.0, scale))
+                            .border_1()
+                            .border_color(theme::glass_rim_border())
+                            .cursor_pointer()
+                            .flex()
+                            .justify_center()
+                            .text_size(s(11.5, scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                st.update(cx, |s, cx| s.download_ai_karaoke_model(cx));
+                            })
+                            .child("Download MDX-Net Model (~55 MB)");
+                        theme::apply_smooth_hover(
+                            btn,
+                            "karaoke-pop-dl-ai",
+                            theme::active_pill(),
+                            theme::glass_surface_hover(),
+                        )
+                    })
+                })
+                .child({
+                    let st = state_entity.clone();
+                    let b_cell = browser_cell.clone();
+                    let n_browse = on_notify.clone();
+                    let need_fetch = ytm_candidates.is_empty() && !ytm_browse_loading;
+                    let btn = div()
+                        .id("karaoke-pop-browse-ytm")
+                        .w_full()
+                        .py(s(6.0, scale))
+                        .px(s(10.0, scale))
+                        .rounded(s(10.0, scale))
+                        .border_1()
+                        .border_color(if browser_open {
+                            theme::glass_rim_border()
+                        } else {
+                            theme::glass_border()
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .justify_center()
+                        .text_size(s(11.5, scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_primary())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let next = !b_cell.get();
+                            b_cell.set(next);
+                            if next && need_fetch {
+                                st.update(cx, |s, cx| s.browse_ytm_instrumentals(None, cx));
+                            }
+                            n_browse(cx);
+                        })
+                        .child(if browser_open {
+                            "Hide YTM Instrumentals"
+                        } else {
+                            "Browse YTM Instrumentals"
+                        });
+                    theme::apply_smooth_button_bg(
+                        btn,
+                        "karaoke-pop-browse-ytm",
+                        browser_open,
+                        theme::glass_surface(),
+                        theme::active_pill(),
+                        theme::glass_surface_hover(),
+                    )
+                })
+                .when(browser_open, |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(s(6.0, scale))
+                            .pt(s(4.0, scale))
+                            .border_t_1()
+                            .border_color(theme::glass_border())
+                            .when_some(ytm_input, |bcol, input_ent| {
+                                let st = state_entity.clone();
+                                let input_btn = input_ent.clone();
+                                bcol.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(s(6.0, scale))
+                                        .child(div().flex_1().min_w_0().child(input_ent))
+                                        .child({
+                                            let btn = div()
+                                                .id("karaoke-pop-ytm-search-btn")
+                                                .flex_none()
+                                                .px(s(9.0, scale))
+                                                .py(s(5.0, scale))
+                                                .rounded(s(8.0, scale))
+                                                .border_1()
+                                                .border_color(theme::glass_rim_border())
+                                                .cursor_pointer()
+                                                .text_size(s(11.0, scale))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::text_primary())
+                                                .on_click(move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let q = input_btn
+                                                        .read(cx)
+                                                        .value
+                                                        .trim()
+                                                        .to_string();
+                                                    st.update(cx, |s, cx| {
+                                                        s.browse_ytm_instrumentals(Some(q), cx);
+                                                    });
+                                                })
+                                                .child("Search");
+                                            theme::apply_smooth_hover(
+                                                btn,
+                                                "karaoke-pop-ytm-search-btn",
+                                                theme::active_pill(),
+                                                theme::glass_surface_hover(),
+                                            )
+                                        }),
+                                )
+                            })
+                            .when(ytm_browse_loading, |bcol| {
+                                bcol.child(
+                                    div()
+                                        .text_size(s(11.0, scale))
+                                        .text_color(theme::text_muted())
+                                        .child("Searching YouTube Music..."),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("karaoke-ytm-browser-list")
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(s(4.0, scale))
+                                    .when(ytm_candidates.is_empty() && !ytm_browse_loading, |list| {
+                                        list.child(
+                                            div()
+                                                .text_size(s(10.5, scale))
+                                                .text_color(theme::text_muted())
+                                                .child("No instrumental matches yet. Try keywords like \"low key\" or \"piano\"."),
+                                        )
+                                    })
+                                    .children(ytm_candidates.into_iter().map(|cand| {
+                                        let selected =
+                                            ytm_matched_id.as_deref() == Some(cand.id.as_str());
+                                        let st = state_entity.clone();
+                                        let cand_click = cand.clone();
+                                        let id =
+                                            SharedString::from(format!("karaoke-pop-ytm-{}", cand.id));
+                                        let delta_str = if orig_dur > 0 && cand.duration_secs > 0 {
+                                            let diff = cand.duration_secs as i64 - orig_dur as i64;
+                                            if diff == 0 {
+                                                " • exact".to_string()
+                                            } else {
+                                                format!(" • {diff:+}s")
+                                            }
+                                        } else {
+                                            String::new()
+                                        };
+                                        let dur_str = if cand.duration_secs > 0 {
+                                            format_duration(cand.duration_secs)
+                                        } else {
+                                            "?:??".to_string()
+                                        };
+                                        let btn = div()
+                                            .id(id.clone())
+                                            .w_full()
+                                            .px(s(8.0, scale))
+                                            .py(s(6.0, scale))
+                                            .rounded(s(8.0, scale))
+                                            .border_1()
+                                            .border_color(if selected {
+                                                theme::glass_rim_border()
+                                            } else {
+                                                theme::glass_border()
+                                            })
+                                            .cursor_pointer()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(s(1.5, scale))
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                st.update(cx, |s, cx| {
+                                                    s.select_ytm_instrumental_candidate(
+                                                        cand_click.clone(),
+                                                        cx,
+                                                    );
+                                                });
+                                            })
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .text_size(s(11.5, scale))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::text_primary())
+                                                    .child(cand.title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .text_size(s(10.0, scale))
+                                                    .text_color(theme::text_muted())
+                                                    .child(format!(
+                                                        "{} • {dur_str}{delta_str}",
+                                                        cand.artist
+                                                    )),
+                                            );
+                                        theme::apply_smooth_button_bg(
+                                            btn,
+                                            id,
+                                            selected,
+                                            theme::glass_surface(),
+                                            theme::active_pill(),
+                                            theme::glass_surface_hover(),
+                                        )
+                                    })),
+                            ),
+                    )
+                })
+                .when_some(open_karaoke_settings, |col, open_fn| {
+                    let pop = pop_cell.clone();
+                    let n = on_notify.clone();
+                    col.child({
+                        let btn = div()
+                            .id("karaoke-pop-open-settings")
+                            .w_full()
+                            .py(s(6.0, scale))
+                            .rounded(s(10.0, scale))
+                            .border_1()
+                            .border_color(theme::glass_border())
+                            .cursor_pointer()
+                            .flex()
+                            .justify_center()
+                            .text_size(s(11.5, scale))
+                            .text_color(theme::text_secondary())
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                pop.set(false);
+                                n(cx);
+                                open_fn(cx);
+                            })
+                            .child("Open Karaoke Settings");
+                        theme::apply_smooth_hover(
+                            btn,
+                            "karaoke-pop-open-settings",
+                            theme::glass_surface(),
+                            theme::active_pill(),
+                        )
+                    })
+                }),
         )
-        .when(show_download_ai, |col| {
-            let st = state_entity.clone();
-            col.child({
-                let btn = div()
-                    .id("karaoke-pop-dl-ai")
-                    .w_full()
-                    .py(s(6.0, scale))
-                    .rounded(s(10.0, scale))
-                    .border_1()
-                    .border_color(theme::glass_rim_border())
-                    .cursor_pointer()
-                    .flex()
-                    .justify_center()
-                    .text_size(s(11.5, scale))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text_primary())
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        st.update(cx, |s, cx| s.download_ai_karaoke_model(cx));
-                    })
-                    .child("Download MDX-Net Model (~55 MB)");
-                theme::apply_smooth_hover(
-                    btn,
-                    "karaoke-pop-dl-ai",
-                    theme::active_pill(),
-                    theme::glass_surface_hover(),
-                )
-            })
-        })
-        .when_some(open_karaoke_settings, |col, open_fn| {
-            let pop = pop_cell.clone();
-            let n = on_notify.clone();
-            col.child({
-                let btn = div()
-                    .id("karaoke-pop-open-settings")
-                    .w_full()
-                    .py(s(6.0, scale))
-                    .rounded(s(10.0, scale))
-                    .border_1()
-                    .border_color(theme::glass_border())
-                    .cursor_pointer()
-                    .flex()
-                    .justify_center()
-                    .text_size(s(11.5, scale))
-                    .text_color(theme::text_secondary())
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        pop.set(false);
-                        n(cx);
-                        open_fn(cx);
-                    })
-                    .child("Open Karaoke Settings");
-                theme::apply_smooth_hover(
-                    btn,
-                    "karaoke-pop-open-settings",
-                    theme::glass_surface(),
-                    theme::active_pill(),
-                )
-            })
-        })
         .into_any_element()
 }
 

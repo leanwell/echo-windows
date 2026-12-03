@@ -260,6 +260,7 @@ pub fn render_playback_bar(
         .and_then(|t| t.thumbnail_url.as_deref())
         .and_then(|url| state.get_image(url));
     let frosted_backdrop = state.frosted_backdrop.clone();
+    let seeker_color = theme::seekbar_color(state.shader_settings, state.ambient_palette);
     let viewport = window.viewport_size();
     let vp_w = f32::from(viewport.width);
     let vp_h = f32::from(viewport.height);
@@ -476,7 +477,7 @@ pub fn render_playback_bar(
                             div()
                                 .h_full()
                                 .w(relative(progress))
-                                .bg(theme::accent_seeker()),
+                                .bg(seeker_color),
                         ),
                 )
                 .when(show_seeker_hover, |el| {
@@ -490,7 +491,7 @@ pub fn render_playback_bar(
                             .rounded(s(6.0, scale))
                             .bg(theme::text_primary())
                             .border_1()
-                            .border_color(theme::accent_seeker()),
+                            .border_color(seeker_color),
                     )
                     .when_some(tooltip_left_px, |el, left_px| {
                         el.child(
@@ -765,11 +766,7 @@ pub fn render_playback_bar(
                                     svg()
                                         .path("icons/shuffle.svg")
                                         .size(s(22.0, scale))
-                                        .text_color(if shuffle {
-                                            theme::accent_seeker()
-                                        } else {
-                                            theme::text_secondary()
-                                        }),
+                                        .text_color(theme::text_secondary()),
                                 ),
                             )
                         })
@@ -931,11 +928,7 @@ pub fn render_playback_bar(
                                     svg()
                                         .path(repeat_icon)
                                         .size(s(22.0, scale))
-                                        .text_color(if repeat_active {
-                                            theme::accent_seeker()
-                                        } else {
-                                            theme::text_secondary()
-                                        }),
+                                        .text_color(theme::text_secondary()),
                                 ),
                             )
                         }),

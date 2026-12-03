@@ -472,6 +472,12 @@ pub fn hover_progress(id: &str) -> f32 {
     })
 }
 
+/// Whether `id` currently has active pointer hover tracked by `set_hovered`.
+pub fn is_hovered(id: &str) -> bool {
+    let key = hash_key_with_salt(id, 0x484F_5652);
+    ENGINE.with(|eng| eng.borrow().hover_flags.get(&key).copied().unwrap_or(false))
+}
+
 /// Set press/active target for an element and request a redraw if changed.
 pub fn set_pressed(id: &str, pressed: bool, window: &mut Window) {
     let key = hash_key_with_salt(id, 0x5052_4553);

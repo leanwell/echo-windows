@@ -299,16 +299,20 @@ impl QueueState {
 
 pub const DEFAULT_UI_SCALE: f32 = 0.78;
 pub const TOAST_DURATION_MS: u64 = 2600;
+pub const MAX_SEARCH_HISTORY: usize = 6;
+pub const MAX_SEARCH_SONG_HISTORY: usize = 6;
 
 pub struct EchoState {
     pub services: Services,
     pub route: Route,
     pub previous_dashboard_route: Route,
+    pub expanded_return_route: Option<Route>,
     pub last_expanded_tab: ExpandedTab,
     pub search_open: bool,
     pub search_query: String,
     pub search_results: LoadState<SearchResults>,
     pub search_history: Vec<String>,
+    pub search_song_history: Vec<Track>,
     pub live_search_query: String,
     pub live_search_results: LoadState<SearchResults>,
     pub ui_scale: f32,
@@ -340,6 +344,8 @@ pub struct EchoState {
     pub motion_settings: MotionSettings,
     pub karaoke_settings: KaraokeSettings,
     pub karaoke_status: KaraokeRuntimeStatus,
+    pub ytm_instrumental_candidates: Vec<Track>,
+    pub ytm_browse_loading: bool,
     pub crossfade_enabled: bool,
     pub crossfade_intensity: f32,
     pub expanded_fullscreen: bool,
@@ -366,6 +372,7 @@ pub struct EchoState {
     active_playback_seq: u64,
     lyrics_seq: u64,
     karaoke_seq: u64,
+    ytm_browse_seq: u64,
     active_karaoke_override_track: Option<String>,
     karaoke_cancel: Option<Arc<AtomicBool>>,
     live_search_seq: u64,
@@ -490,7 +497,16 @@ impl EchoState {
             .flatten()
             .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
             .unwrap_or_default();
-        search_history.truncate(6);
+        search_history.truncate(MAX_SEARCH_HISTORY);
+
+        let mut search_song_history = services
+            .store
+            .get_setting("search_song_history")
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str::<Vec<Track>>(&v).ok())
+            .unwrap_or_default();
+        search_song_history.truncate(MAX_SEARCH_SONG_HISTORY);
 
         services.audio.send(AudioCommand::SetVolume(if muted { 0.0 } else { volume }));
         services.audio.send(AudioCommand::SetCrossfade {
@@ -516,11 +532,13 @@ impl EchoState {
             services,
             route: Route::Home,
             previous_dashboard_route: Route::Home,
+            expanded_return_route: None,
             last_expanded_tab,
             search_open: false,
             search_query: String::new(),
             search_results: LoadState::Idle,
             search_history,
+            search_song_history,
             live_search_query: String::new(),
             live_search_results: LoadState::Idle,
             ui_scale,
@@ -549,6 +567,8 @@ impl EchoState {
             motion_settings,
             karaoke_settings,
             karaoke_status: initial_karaoke_status,
+            ytm_instrumental_candidates: Vec::new(),
+            ytm_browse_loading: false,
             crossfade_enabled,
             crossfade_intensity,
             expanded_fullscreen: false,
@@ -573,6 +593,7 @@ impl EchoState {
             active_playback_seq: 0,
             lyrics_seq: 0,
             karaoke_seq: 0,
+            ytm_browse_seq: 0,
             active_karaoke_override_track: None,
             karaoke_cancel: None,
             live_search_seq: 0,
@@ -798,6 +819,16 @@ impl EchoState {
         }
     }
 
+    pub fn underlying_dashboard_route(&self) -> &Route {
+        match &self.route {
+            Route::Expanded(_) => self
+                .expanded_return_route
+                .as_ref()
+                .unwrap_or(&self.previous_dashboard_route),
+            r => r,
+        }
+    }
+
     pub fn set_route(&mut self, route: Route, cx: &mut Context<Self>) {
         if matches!(
             route,
@@ -805,6 +836,7 @@ impl EchoState {
         ) {
             self.previous_dashboard_route = route.clone();
         }
+        self.expanded_return_route = None;
         self.route = route;
         self.prefetch_images_for_route(cx);
         self.sync_ambient_timer(cx);
@@ -815,8 +847,12 @@ impl EchoState {
     pub fn toggle_expanded(&mut self, cx: &mut Context<Self>) {
         if matches!(self.route, Route::Expanded(_)) {
             self.expanded_fullscreen = false;
-            self.route = self.previous_dashboard_route.clone();
+            self.route = self
+                .expanded_return_route
+                .take()
+                .unwrap_or_else(|| self.previous_dashboard_route.clone());
         } else {
+            self.expanded_return_route = Some(self.route.clone());
             self.route = Route::Expanded(self.last_expanded_tab);
         }
         self.prefetch_images_for_route(cx);
@@ -851,6 +887,9 @@ impl EchoState {
     }
 
     pub fn open_expanded_tab(&mut self, tab: ExpandedTab, cx: &mut Context<Self>) {
+        if !matches!(self.route, Route::Expanded(_)) {
+            self.expanded_return_route = Some(self.route.clone());
+        }
         self.last_expanded_tab = tab;
         let val = match tab {
             ExpandedTab::UpNext => "up_next",
@@ -865,7 +904,13 @@ impl EchoState {
 
     pub fn set_search_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.search_open = open;
-        if !open {
+        if open {
+            for track in &self.search_song_history {
+                if let Some(url) = &track.thumbnail_url {
+                    self.ensure_image(url, 160, cx);
+                }
+            }
+        } else {
             self.live_search_seq = self.live_search_seq.wrapping_add(1);
             self._live_search_task = None;
             if matches!(self.route, Route::Search) {
@@ -1018,7 +1063,7 @@ impl EchoState {
         self.search_history
             .retain(|q| !q.eq_ignore_ascii_case(trimmed));
         self.search_history.insert(0, trimmed.to_string());
-        self.search_history.truncate(6);
+        self.search_history.truncate(MAX_SEARCH_HISTORY);
         if let Ok(json) = serde_json::to_string(&self.search_history) {
             let _ = self.services.store.set_setting("search_history", &json);
         }
@@ -1038,6 +1083,34 @@ impl EchoState {
         cx.notify();
     }
 
+    pub fn record_search_song_history(&mut self, track: Track, cx: &mut Context<Self>) {
+        if let Some(url) = &track.thumbnail_url {
+            self.ensure_image(url, 160, cx);
+        }
+        self.search_song_history.retain(|t| t.id != track.id);
+        self.search_song_history.insert(0, track);
+        self.search_song_history.truncate(MAX_SEARCH_SONG_HISTORY);
+        if let Ok(json) = serde_json::to_string(&self.search_song_history) {
+            let _ = self.services.store.set_setting("search_song_history", &json);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn remove_search_song_history(&mut self, track_id: &str, cx: &mut Context<Self>) {
+        self.search_song_history.retain(|t| t.id != track_id);
+        if let Ok(json) = serde_json::to_string(&self.search_song_history) {
+            let _ = self.services.store.set_setting("search_song_history", &json);
+        }
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_search_song_history(&mut self, cx: &mut Context<Self>) {
+        self.search_song_history.clear();
+        let _ = self.services.store.set_setting("search_song_history", "[]");
+        cx.notify();
+    }
+
     pub fn submit_search(&mut self, query: String, cx: &mut Context<Self>) {
         let trimmed = query.trim().to_string();
         self.search_query = trimmed.clone();
@@ -1045,6 +1118,8 @@ impl EchoState {
             return;
         }
         self.record_search_history(&trimmed);
+        self.expanded_fullscreen = false;
+        self.expanded_return_route = None;
         self.search_open = true;
         self.route = Route::Search;
         self.search_results = LoadState::Loading;
@@ -1075,6 +1150,7 @@ impl EchoState {
 
     pub fn open_artist(&mut self, artist: ArtistItem, cx: &mut Context<Self>) {
         self.expanded_fullscreen = false;
+        self.expanded_return_route = None;
         let album = AlbumItem {
             id: artist.id.clone(),
             title: artist.name.clone(),
@@ -1107,6 +1183,7 @@ impl EchoState {
 
     pub fn open_collection(&mut self, album: AlbumItem, cx: &mut Context<Self>) {
         self.expanded_fullscreen = false;
+        self.expanded_return_route = None;
         let id = album.id.clone();
         let is_playlist = album.is_playlist;
         if id.starts_with("local-pl-") {
@@ -1808,10 +1885,14 @@ impl EchoState {
             cancel.store(true, Ordering::Relaxed);
         }
         let seq = self.karaoke_seq;
-        let existing_candidates = match &self.karaoke_status {
-            KaraokeRuntimeStatus::YtmMatched { candidates, .. }
-            | KaraokeRuntimeStatus::YtmFallbackDsp { candidates, .. } => candidates.clone(),
-            _ => vec![candidate.clone()],
+        let existing_candidates = if !self.ytm_instrumental_candidates.is_empty() {
+            self.ytm_instrumental_candidates.clone()
+        } else {
+            match &self.karaoke_status {
+                KaraokeRuntimeStatus::YtmMatched { candidates, .. }
+                | KaraokeRuntimeStatus::YtmFallbackDsp { candidates, .. } => candidates.clone(),
+                _ => vec![candidate.clone()],
+            }
         };
         self.karaoke_status = KaraokeRuntimeStatus::SearchingYtm;
         cx.notify();
@@ -2015,6 +2096,7 @@ impl EchoState {
                                     Duration::from_millis(state.effective_position_ms());
                                 let latest_paused = !state.is_playing;
                                 state.active_karaoke_override_track = Some(track.id.clone());
+                                state.ytm_instrumental_candidates = candidates.clone();
                                 state.services.audio.send(AudioCommand::PlayUrlAt {
                                     track_id: track.id.clone(),
                                     url: resolved.url,
@@ -2037,6 +2119,7 @@ impl EchoState {
                                 );
                             }
                             Ok((None, candidates)) => {
+                                state.ytm_instrumental_candidates = candidates.clone();
                                 state.services.audio.set_karaoke_dsp_bypass(false);
                                 state.karaoke_status = KaraokeRuntimeStatus::YtmFallbackDsp {
                                     reason: format!(
@@ -2321,6 +2404,70 @@ impl EchoState {
             return;
         }
         self.show_toast("Cleared cached AI instrumentals", cx);
+    }
+
+    pub fn browse_ytm_instrumentals(
+        &mut self,
+        custom_query: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(track) = self.current_track().cloned() else {
+            return;
+        };
+        self.ytm_browse_seq = self.ytm_browse_seq.wrapping_add(1);
+        let seq = self.ytm_browse_seq;
+        self.ytm_browse_loading = true;
+        cx.notify();
+
+        let ytm = self.services.ytm.clone();
+        let rt = self.services.runtime.clone();
+        let orig_id = track.id.clone();
+        let title = track.title.clone();
+        let artist = track.artist.clone();
+        let dur = track.duration_secs;
+        let query_clean = custom_query
+            .map(|q| q.trim().to_string())
+            .filter(|q| !q.is_empty());
+
+        self.spawn_tokio(
+            rt,
+            async move {
+                ytm.search_instrumental_candidates_with_query(
+                    &title,
+                    &artist,
+                    &orig_id,
+                    dur,
+                    query_clean.as_deref(),
+                    12,
+                )
+                .await
+            },
+            cx,
+            move |state, res, cx| {
+                if state.ytm_browse_seq != seq
+                    || state.current_track().is_none_or(|t| t.id != track.id)
+                {
+                    return;
+                }
+                state.ytm_browse_loading = false;
+                match res {
+                    Ok(candidates) => {
+                        state.ytm_instrumental_candidates = candidates.clone();
+                        match &mut state.karaoke_status {
+                            KaraokeRuntimeStatus::YtmMatched { candidates: c, .. }
+                            | KaraokeRuntimeStatus::YtmFallbackDsp { candidates: c, .. } => {
+                                *c = candidates;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(err) => {
+                        state.show_toast(format!("YTM search error: {err}"), cx);
+                    }
+                }
+                cx.notify();
+            },
+        );
     }
 
     pub fn reset_shader_settings(&mut self, cx: &mut Context<Self>) {
@@ -2835,6 +2982,9 @@ impl EchoState {
         let seq = self.active_playback_seq;
         self.active_karaoke_override_track = None;
         self.karaoke_seq = self.karaoke_seq.wrapping_add(1);
+        self.ytm_browse_seq = self.ytm_browse_seq.wrapping_add(1);
+        self.ytm_instrumental_candidates.clear();
+        self.ytm_browse_loading = false;
         if let Some(cancel) = self.karaoke_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }

@@ -178,50 +178,82 @@ impl YouTubeMusicService {
         original_id: &str,
         target_duration_secs: u32,
     ) -> Result<Vec<Track>, YtmError> {
-        let clean_title = clean_search_title(title);
-        let clean_artist = primary_search_artist(artist);
+        self.search_instrumental_candidates_with_query(
+            title,
+            artist,
+            original_id,
+            target_duration_secs,
+            None,
+            12,
+        )
+        .await
+    }
+
+    pub async fn search_instrumental_candidates_with_query(
+        &self,
+        title: &str,
+        artist: &str,
+        original_id: &str,
+        target_duration_secs: u32,
+        custom_query: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Track>, YtmError> {
         let q = self.client.query();
+        let custom = custom_query.map(str::trim).filter(|s| !s.is_empty());
 
-        let query_inst = format!("{clean_title} {clean_artist} instrumental")
-            .trim()
-            .to_string();
-        let mut tracks: Vec<Track> = q
-            .music_search_tracks(&query_inst)
-            .await
-            .map_err(|e| YtmError::Request(e.to_string()))?
-            .items
-            .items
-            .into_iter()
-            .map(map_track)
-            .collect();
-
-        let has_close_duration = target_duration_secs > 0
-            && tracks
-                .iter()
-                .any(|t| t.id != original_id && t.duration_secs.abs_diff(target_duration_secs) <= 10);
-
-        if !has_close_duration {
-            let query_karaoke = format!("{clean_title} {clean_artist} karaoke")
+        let mut tracks: Vec<Track> = if let Some(query_text) = custom {
+            q.music_search_tracks(query_text)
+                .await
+                .map_err(|e| YtmError::Request(e.to_string()))?
+                .items
+                .items
+                .into_iter()
+                .map(map_track)
+                .collect()
+        } else {
+            let clean_title = clean_search_title(title);
+            let clean_artist = primary_search_artist(artist);
+            let query_inst = format!("{clean_title} {clean_artist} instrumental")
                 .trim()
                 .to_string();
-            if let Ok(res) = q.music_search_tracks(&query_karaoke).await {
-                tracks.extend(res.items.items.into_iter().map(map_track));
+            let mut found: Vec<Track> = q
+                .music_search_tracks(&query_inst)
+                .await
+                .map_err(|e| YtmError::Request(e.to_string()))?
+                .items
+                .items
+                .into_iter()
+                .map(map_track)
+                .collect();
+
+            let has_close_duration = target_duration_secs > 0
+                && found.iter().any(|t| {
+                    t.id != original_id && t.duration_secs.abs_diff(target_duration_secs) <= 10
+                });
+
+            if !has_close_duration {
+                let query_karaoke = format!("{clean_title} {clean_artist} karaoke")
+                    .trim()
+                    .to_string();
+                if let Ok(res) = q.music_search_tracks(&query_karaoke).await {
+                    found.extend(res.items.items.into_iter().map(map_track));
+                }
             }
-        }
+            found
+        };
 
         tracks.retain(|t| t.id != original_id);
         dedup_tracks(&mut tracks);
         tracks.sort_by(|a, b| {
             let sa = score_instrumental_candidate(a, title, target_duration_secs);
             let sb = score_instrumental_candidate(b, title, target_duration_secs);
-            sb.cmp(&sa)
-                .then_with(|| {
-                    a.duration_secs
-                        .abs_diff(target_duration_secs)
-                        .cmp(&b.duration_secs.abs_diff(target_duration_secs))
-                })
+            sb.cmp(&sa).then_with(|| {
+                a.duration_secs
+                    .abs_diff(target_duration_secs)
+                    .cmp(&b.duration_secs.abs_diff(target_duration_secs))
+            })
         });
-        tracks.truncate(6);
+        tracks.truncate(limit.max(1));
         Ok(tracks)
     }
 

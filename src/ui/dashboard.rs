@@ -39,13 +39,7 @@ pub fn render_dashboard(
     window: &Window,
     cx: &mut App,
 ) -> AnyElement {
-    let route = {
-        let state = state_entity.read(cx);
-        match &state.route {
-            Route::Expanded(_) => state.previous_dashboard_route.clone(),
-            other => other.clone(),
-        }
-    };
+    let route = state_entity.read(cx).underlying_dashboard_route().clone();
     let vp_w = window.viewport_size().width;
     match route {
         Route::Home => render_home(
@@ -1343,9 +1337,13 @@ fn render_track_row(
         })
         .on_click({
             let entity = state_entity.clone();
+            let record_search_song = prefix == "search-song";
             move |_, _, cx| {
                 if play_as_radio {
                     entity.update(cx, |s, cx| {
+                        if record_search_song {
+                            s.record_search_song_history(track_single.clone(), cx);
+                        }
                         s.play_track_with_radio(track_single.clone(), cx);
                     });
                 } else if play_as_playlist {

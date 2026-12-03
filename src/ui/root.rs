@@ -85,6 +85,7 @@ pub struct EchoApp {
     pub search_input: Entity<SearchInput>,
     pub lyrics_title_input: Entity<SearchInput>,
     pub lyrics_artist_input: Entity<SearchInput>,
+    pub ytm_search_input: Entity<SearchInput>,
     pub focus_handle: FocusHandle,
     pub dashboard_scrolls: DashboardScrollHandles,
     pub expanded_scrolls: ExpandedScrollHandles,
@@ -110,12 +111,43 @@ pub struct EchoApp {
     closing_toast: Option<String>,
     toast_anim_gen: u64,
     last_os_fullscreen: bool,
+    fullscreen_cursor_hidden: bool,
+    fullscreen_cursor_seq: u64,
+    _fullscreen_cursor_task: Option<Task<()>>,
     last_lyrics_prefill_track_id: Option<String>,
     marquee_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EchoApp {
+    fn schedule_fullscreen_cursor_hide(&mut self, cx: &mut Context<Self>) {
+        self.fullscreen_cursor_seq = self.fullscreen_cursor_seq.wrapping_add(1);
+        let seq = self.fullscreen_cursor_seq;
+        let view_weak = cx.entity().downgrade();
+        self._fullscreen_cursor_task = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2500))
+                .await;
+            let _ = view_weak.update(cx, |this, cx| {
+                if this.fullscreen_cursor_seq == seq && this.last_os_fullscreen {
+                    this.fullscreen_cursor_hidden = true;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn on_fullscreen_mouse_activity(&mut self, cx: &mut Context<Self>) {
+        if !self.last_os_fullscreen {
+            return;
+        }
+        if self.fullscreen_cursor_hidden {
+            self.fullscreen_cursor_hidden = false;
+            cx.notify();
+        }
+        self.schedule_fullscreen_cursor_hide(cx);
+    }
+
     fn set_settings_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.settings_open != open {
             self.settings_open = open;
@@ -284,18 +316,35 @@ impl EchoApp {
             let mut input = SearchInput::new(cx);
             input.placeholder = "Song title...".into();
             input.ui_scale = initial_scale;
+            input.compact = true;
             input
         });
         let lyrics_artist_input = cx.new(|cx| {
             let mut input = SearchInput::new(cx);
             input.placeholder = "Artist...".into();
             input.ui_scale = initial_scale;
+            input.compact = true;
+            input
+        });
+        let ytm_search_input = cx.new(|cx| {
+            let mut input = SearchInput::new(cx);
+            input.placeholder = "Search instrumental (e.g. low key, piano)...".into();
+            input.ui_scale = initial_scale;
+            input.compact = true;
+            let state_ytm_submit = state.clone();
+            input.on_submit = Some(Rc::new(move |query, _, cx| {
+                let q = query.trim().to_string();
+                state_ytm_submit.update(cx, |s, cx| {
+                    s.browse_ytm_instrumentals(Some(q), cx);
+                });
+            }));
             input
         });
 
         let mut expanded_scrolls = ExpandedScrollHandles::new();
         expanded_scrolls.lyrics_title_input = Some(lyrics_title_input.clone());
         expanded_scrolls.lyrics_artist_input = Some(lyrics_artist_input.clone());
+        expanded_scrolls.ytm_search_input = Some(ytm_search_input.clone());
         let view_karaoke_settings = view_weak.clone();
         expanded_scrolls.on_open_karaoke_settings = Some(Rc::new(move |cx| {
             let _ = view_karaoke_settings.update(cx, |this, cx| {
@@ -317,6 +366,7 @@ impl EchoApp {
             search_input,
             lyrics_title_input,
             lyrics_artist_input,
+            ytm_search_input,
             focus_handle,
             dashboard_scrolls: DashboardScrollHandles::new(),
             expanded_scrolls,
@@ -342,12 +392,39 @@ impl EchoApp {
             closing_toast: None,
             toast_anim_gen: 0,
             last_os_fullscreen: false,
+            fullscreen_cursor_hidden: false,
+            fullscreen_cursor_seq: 0,
+            _fullscreen_cursor_task: None,
             last_lyrics_prefill_track_id: None,
             marquee_task: None,
             _subscriptions: vec![sub_state, sub_window],
         }
     }
 }
+
+impl Drop for EchoApp {
+    fn drop(&mut self) {
+        set_fullscreen_keep_awake(false);
+    }
+}
+
+#[cfg(windows)]
+fn set_fullscreen_keep_awake(awake: bool) {
+    use windows_sys::Win32::System::Power::{
+        ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+    };
+    let flags = if awake {
+        ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    unsafe {
+        SetThreadExecutionState(flags);
+    }
+}
+
+#[cfg(not(windows))]
+fn set_fullscreen_keep_awake(_awake: bool) {}
 
 impl Focusable for EchoApp {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
@@ -416,6 +493,11 @@ impl Render for EchoApp {
         }
         if (self.lyrics_artist_input.read(cx).ui_scale - scale).abs() > 0.001 {
             self.lyrics_artist_input.update(cx, |input, _| {
+                input.ui_scale = scale;
+            });
+        }
+        if (self.ytm_search_input.read(cx).ui_scale - scale).abs() > 0.001 {
+            self.ytm_search_input.update(cx, |input, _| {
                 input.ui_scale = scale;
             });
         }
@@ -524,6 +606,15 @@ impl Render for EchoApp {
         let in_fullscreen = is_expanded && expanded_fullscreen;
         if in_fullscreen != self.last_os_fullscreen {
             self.last_os_fullscreen = in_fullscreen;
+            set_fullscreen_keep_awake(in_fullscreen);
+            if in_fullscreen {
+                self.fullscreen_cursor_hidden = false;
+                self.schedule_fullscreen_cursor_hide(cx);
+            } else {
+                self.fullscreen_cursor_hidden = false;
+                self.fullscreen_cursor_seq = self.fullscreen_cursor_seq.wrapping_add(1);
+                self._fullscreen_cursor_task = None;
+            }
             if window.is_fullscreen() != in_fullscreen {
                 window.toggle_fullscreen();
             }
@@ -923,6 +1014,9 @@ impl Render for EchoApp {
             .relative()
             .flex()
             .flex_col()
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                this.on_fullscreen_mouse_activity(cx);
+            }))
             .font_family(theme::FONT_FAMILY)
             .text_color(theme::text_primary())
             .bg(rgba(0x161124FF))
@@ -1193,6 +1287,17 @@ impl Render for EchoApp {
             .when_some(settings_overlay, |el, modal| el.child(modal))
             .when_some(playlist_modal_overlay, |el, modal| el.child(modal))
             .when_some(error_details_overlay, |el, modal| el.child(modal))
+            .when(in_fullscreen && self.fullscreen_cursor_hidden, |el| {
+                el.child(
+                    canvas(
+                        |_, _, _| {},
+                        |_, _, window, _| {
+                            window.set_window_cursor_style(gpui::CursorStyle::None);
+                        },
+                    )
+                    .size_0(),
+                )
+            })
             .map(|el| {
                 motion::schedule_if_active(window);
                 el
@@ -2491,6 +2596,221 @@ fn settings_slider_row(
         .into_any_element()
 }
 
+fn settings_seekbar_color_panel(
+    shader: ShaderSettings,
+    drag: &SliderDragState,
+    scale: f32,
+    state_entity: Entity<EchoState>,
+) -> AnyElement {
+    const PANEL_ID: &str = "seekbar-color-panel";
+    let custom_u32 = shader.seekbar_custom_color;
+    let custom_rgba = rgba(custom_u32);
+    let custom_hsla = gpui::Hsla::from(custom_rgba);
+    let sel_x = custom_hsla.h.clamp(0.0, 1.0);
+    let sel_y = ((0.92 - custom_hsla.l) / 0.80).clamp(0.0, 1.0);
+    let hex_label = format!("#{:06X}", custom_u32 >> 8);
+    let is_default = custom_u32 == theme::DEFAULT_SEEKBAR_COLOR;
+    let album_art_active = shader.enabled && shader.seekbar_match_album_art;
+
+    let hit_xy = |pos: gpui::Point<Pixels>, bounds: Bounds<Pixels>| -> (f32, f32) {
+        let w = f32::from(bounds.size.width).max(1.0);
+        let h = f32::from(bounds.size.height).max(1.0);
+        let x = ((f32::from(pos.x) - f32::from(bounds.origin.x)) / w).clamp(0.0, 1.0);
+        let y = ((f32::from(pos.y) - f32::from(bounds.origin.y)) / h).clamp(0.0, 1.0);
+        (x, y)
+    };
+
+    let apply_xy = {
+        let st = state_entity.clone();
+        Rc::new(move |x: f32, y: f32, cx: &mut App| {
+            let hue = x.clamp(0.0, 1.0);
+            let light = (0.92 - y * 0.80).clamp(0.12, 0.92);
+            let picked = theme::rgba_to_u32(gpui::Rgba::from(gpui::hsla(hue, 0.92, light, 1.0)));
+            st.update(cx, |s, cx| {
+                s.update_shader_settings(false, |c| c.seekbar_custom_color = picked, cx)
+            });
+        })
+    };
+
+    let active_down = drag.active_id.clone();
+    let bounds_down = drag.bounds.clone();
+    let cb_down = apply_xy.clone();
+
+    let active_move = drag.active_id.clone();
+    let bounds_move = drag.bounds.clone();
+    let cb_move = apply_xy;
+
+    let active_up = drag.active_id.clone();
+    let active_out = drag.active_id.clone();
+    let bounds_canvas = drag.bounds.clone();
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(s(6.0, scale))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(s(8.0, scale))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(s(2.0, scale))
+                        .child(
+                            div()
+                                .text_size(s(13.0, scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .child("Seekbar color"),
+                        )
+                        .when(album_art_active, |col| {
+                            col.child(
+                                div()
+                                    .text_size(s(11.0, scale))
+                                    .text_color(theme::text_muted())
+                                    .child("Used when shader or album art match is off."),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(s(6.0, scale))
+                        .child(
+                            div()
+                                .size(s(18.0, scale))
+                                .rounded(s(9.0, scale))
+                                .bg(custom_rgba)
+                                .border_1()
+                                .border_color(theme::glass_rim_border()),
+                        )
+                        .child(
+                            div()
+                                .text_size(s(12.0, scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_secondary())
+                                .child(hex_label),
+                        )
+                        .when(!is_default, |row| {
+                            let st = state_entity.clone();
+                            row.child(settings_pill(
+                                "seekbar-color-reset",
+                                "Reset",
+                                false,
+                                scale,
+                                move |cx| {
+                                    st.update(cx, |s, cx| {
+                                        s.update_shader_settings(
+                                            false,
+                                            |c| c.seekbar_custom_color = theme::DEFAULT_SEEKBAR_COLOR,
+                                            cx,
+                                        )
+                                    });
+                                },
+                            ))
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .id(PANEL_ID)
+                .w_full()
+                .h(s(112.0, scale))
+                .rounded(s(10.0, scale))
+                .overflow_hidden()
+                .border_1()
+                .border_color(theme::glass_border())
+                .cursor_pointer()
+                .relative()
+                .when(album_art_active, |el| el.opacity(0.65))
+                .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                    cx.stop_propagation();
+                    active_down.set(Some(PANEL_ID));
+                    if let Some(bounds) = bounds_down.borrow().get(PANEL_ID).copied() {
+                        let (x, y) = hit_xy(event.position, bounds);
+                        cb_down(x, y, cx);
+                    }
+                })
+                .on_mouse_move(move |event, _, cx| {
+                    if event.dragging()
+                        && active_move.get() == Some(PANEL_ID)
+                        && let Some(bounds) = bounds_move.borrow().get(PANEL_ID).copied()
+                    {
+                        let (x, y) = hit_xy(event.position, bounds);
+                        cb_move(x, y, cx);
+                    }
+                })
+                .on_mouse_up(MouseButton::Left, move |_, _, _| {
+                    if active_up.get() == Some(PANEL_ID) {
+                        active_up.set(None);
+                    }
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, _, _| {
+                    if active_out.get() == Some(PANEL_ID) {
+                        active_out.set(None);
+                    }
+                })
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            bounds_canvas.borrow_mut().insert(PANEL_ID, bounds);
+                            bounds
+                        },
+                        move |bounds, _, window, _| {
+                            const COLS: usize = 36;
+                            const ROWS: usize = 16;
+                            let w = f32::from(bounds.size.width).max(1.0);
+                            let h = f32::from(bounds.size.height).max(1.0);
+                            let cell_w = w / COLS as f32;
+                            let cell_h = h / ROWS as f32;
+
+                            for row in 0..ROWS {
+                                let y_frac = (row as f32 + 0.5) / ROWS as f32;
+                                let light = (0.92 - y_frac * 0.80).clamp(0.12, 0.92);
+                                let y0 = f32::from(bounds.origin.y) + row as f32 * cell_h;
+                                for col in 0..COLS {
+                                    let hue = (col as f32 + 0.5) / COLS as f32;
+                                    let x0 = f32::from(bounds.origin.x) + col as f32 * cell_w;
+                                    let quad = Bounds {
+                                        origin: gpui::point(px(x0), px(y0)),
+                                        size: gpui::size(px(cell_w + 0.75), px(cell_h + 0.75)),
+                                    };
+                                    window.paint_quad(gpui::fill(
+                                        quad,
+                                        gpui::hsla(hue, 0.92, light, 1.0),
+                                    ));
+                                }
+                            }
+                        },
+                    )
+                    .size_full()
+                    .absolute()
+                    .inset_0(),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(relative(sel_x))
+                        .top(relative(sel_y))
+                        .ml(theme::so(-7.0, scale))
+                        .mt(theme::so(-7.0, scale))
+                        .size(s(14.0, scale))
+                        .rounded(s(7.0, scale))
+                        .bg(custom_rgba)
+                        .border_2()
+                        .border_color(gpui::white()),
+                ),
+        )
+        .into_any_element()
+}
+
 fn settings_tab_index(tab: SettingsTab) -> usize {
     match tab {
         SettingsTab::General => 0,
@@ -2972,6 +3292,31 @@ fn render_settings_modal(
                     },
                 ))
             })
+            .child(settings_toggle_row(
+                "shader-seekbar-album-art",
+                "Match seekbar to album art",
+                "Adjust seekbar color to the dominant color of album art when shader is on.",
+                shader.seekbar_match_album_art,
+                scale,
+                {
+                    let st = state_entity.clone();
+                    move |cx| {
+                        st.update(cx, |s, cx| {
+                            s.update_shader_settings(
+                                false,
+                                |c| c.seekbar_match_album_art = !c.seekbar_match_album_art,
+                                cx,
+                            )
+                        });
+                    }
+                },
+            ))
+            .child(settings_seekbar_color_panel(
+                shader,
+                slider_drag,
+                scale,
+                state_entity.clone(),
+            ))
             .into_any_element(),
         SettingsTab::Motion => div()
             .flex()

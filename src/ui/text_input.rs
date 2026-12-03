@@ -21,6 +21,7 @@ pub struct SearchInput {
     pub value: String,
     pub placeholder: SharedString,
     pub ui_scale: f32,
+    pub compact: bool,
     pub focus_handle: FocusHandle,
     pub on_change: Option<ChangeCallback>,
     pub on_submit: Option<SubmitCallback>,
@@ -40,6 +41,7 @@ impl SearchInput {
             value: String::new(),
             placeholder: "Search songs, albums, artists...".into(),
             ui_scale: DEFAULT_UI_SCALE,
+            compact: false,
             focus_handle: cx.focus_handle(),
             on_change: None,
             on_submit: None,
@@ -323,9 +325,14 @@ impl Focusable for SearchInput {
 impl Render for SearchInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let scale = self.ui_scale;
+        let compact = self.compact;
         let is_focused = self.focus_handle.is_focused(window);
         let is_empty = self.value.is_empty();
-        let font_size = s(15.0, scale);
+        let font_size = if compact {
+            s(11.5, scale)
+        } else {
+            s(15.0, scale)
+        };
         let value_snapshot = self.value.clone();
         let placeholder_snapshot = self.placeholder.clone();
         let cursor = self.cursor.min(value_snapshot.len());
@@ -405,9 +412,21 @@ impl Render for SearchInput {
             .items_center()
             .justify_between()
             .w_full()
-            .h(s(38.0, scale))
-            .px(s(16.0, scale))
-            .rounded(s(19.0, scale))
+            .h(if compact {
+                s(28.0, scale)
+            } else {
+                s(38.0, scale)
+            })
+            .px(if compact {
+                s(8.0, scale)
+            } else {
+                s(16.0, scale)
+            })
+            .rounded(if compact {
+                s(8.0, scale)
+            } else {
+                s(19.0, scale)
+            })
             .bg({
                 let focus_t = crate::ui::motion::transition_delayed(
                     "search-input-focus",
@@ -475,7 +494,11 @@ impl Render for SearchInput {
                                 );
 
                                 let view_w = f32::from(bounds.size.width).max(1.0);
-                                let line_h = s(22.0, scale);
+                                let line_h = if compact {
+                                    s(16.0, scale)
+                                } else {
+                                    s(22.0, scale)
+                                };
                                 let origin_y =
                                     bounds.origin.y + (bounds.size.height - line_h) * 0.5;
 
@@ -518,9 +541,12 @@ impl Render for SearchInput {
                                     let caret_bounds = Bounds {
                                         origin: point(
                                             bounds.origin.x + px(caret_x),
-                                            origin_y + s(2.0, scale),
+                                            origin_y + if compact { s(1.5, scale) } else { s(2.0, scale) },
                                         ),
-                                        size: gpui::size(s(2.0, scale), s(18.0, scale)),
+                                        size: gpui::size(
+                                            s(2.0, scale),
+                                            if compact { s(13.0, scale) } else { s(18.0, scale) },
+                                        ),
                                     };
                                     window.paint_quad(fill(caret_bounds, theme::text_primary()));
                                 }
@@ -532,10 +558,10 @@ impl Render for SearchInput {
             .when(!is_empty, |el| {
                 let btn = div()
                     .id("search-clear-btn")
-                    .px(s(8.0, scale))
-                    .py(s(2.0, scale))
-                    .rounded(s(10.0, scale))
-                    .text_size(s(12.0, scale))
+                    .px(if compact { s(6.0, scale) } else { s(8.0, scale) })
+                    .py(if compact { s(1.0, scale) } else { s(2.0, scale) })
+                    .rounded(if compact { s(6.0, scale) } else { s(10.0, scale) })
+                    .text_size(if compact { s(10.5, scale) } else { s(12.0, scale) })
                     .text_color(theme::text_secondary())
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
