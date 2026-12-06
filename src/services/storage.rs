@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -23,6 +24,22 @@ use crate::models::{
 const MAX_MEMORY_IMAGES: usize = 256;
 const MAX_DISK_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
 static PRUNE_WRITE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// Escapes SQLite `LIKE` wildcards (`\`, `%`, `_`) for queries using `ESCAPE '\'`.
+#[allow(dead_code)]
+pub fn escape_like_pattern(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
 
 pub struct LocalStore {
     conn: Mutex<Connection>,
@@ -86,6 +103,10 @@ impl LocalStore {
                 id TEXT PRIMARY KEY,
                 json TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS dismissed_home_tracks (
+                track_id TEXT PRIMARY KEY,
+                dismissed_at INTEGER NOT NULL
             );
             ",
         )?;
@@ -209,6 +230,33 @@ impl LocalStore {
             if let Ok(track) = serde_json::from_str::<Track>(&json) {
                 out.push(track);
             }
+        }
+        Ok(out)
+    }
+
+    pub fn remove_play_history(&self, track_id: &str) -> Result<(), StorageError> {
+        self.conn
+            .lock()
+            .execute("DELETE FROM play_history WHERE track_id = ?1", params![track_id])?;
+        Ok(())
+    }
+
+    pub fn dismiss_home_track(&self, track_id: &str) -> Result<(), StorageError> {
+        let now = unix_now();
+        self.conn.lock().execute(
+            "INSERT OR REPLACE INTO dismissed_home_tracks (track_id, dismissed_at) VALUES (?1, ?2)",
+            params![track_id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_dismissed_home_tracks(&self) -> Result<HashSet<String>, StorageError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT track_id FROM dismissed_home_tracks")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = HashSet::new();
+        for id in rows.flatten() {
+            out.insert(id);
         }
         Ok(out)
     }
@@ -797,5 +845,37 @@ mod tests {
                 assert!(contrast_ratio(muted, rgb) >= 4.5);
             }
         }
+    }
+
+    #[test]
+    fn escapes_sqlite_like_wildcards() {
+        assert_eq!(escape_like_pattern(r"100%_a\b"), r"100\%\_a\\b");
+    }
+
+    #[test]
+    fn dismiss_home_track_and_remove_history_roundtrip() {
+        let store = LocalStore::open_in_memory().expect("in-memory sqlite");
+        let track = Track {
+            id: "vid_rm".to_string(),
+            title: "Song To Remove".to_string(),
+            artist: "Artist".to_string(),
+            artist_id: None,
+            album: None,
+            album_id: None,
+            year: None,
+            duration_secs: 180,
+            thumbnail_url: None,
+        };
+        store.record_play(&track).expect("record play");
+        assert_eq!(store.top_played_tracks(5).expect("top played").len(), 1);
+
+        store.remove_play_history("vid_rm").expect("remove play history");
+        assert!(store.top_played_tracks(5).expect("top played").is_empty());
+
+        store.dismiss_home_track("vid_rm").expect("dismiss home track");
+        let dismissed = store
+            .list_dismissed_home_tracks()
+            .expect("list dismissed home tracks");
+        assert!(dismissed.contains("vid_rm"));
     }
 }

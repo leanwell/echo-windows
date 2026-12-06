@@ -13,9 +13,9 @@ Echo brings native GPU-rendered playback, real-time audio-reactive shaders, and 
 ## Features
 
 ### Discovery & Library
-- **Home & Discover**: Responsive grids for personalized top picks, playlists, new releases, and top artists.
-- **Instant & Full Search**: Keyboard-driven live search modal (`Ctrl+F`) plus categorized full search results for songs, albums, playlists, and artists.
-- **Saved Collection**: Local SQLite persistence for saved tracks, albums, and playlists, plus image and lyrics disk/LRU caching.
+- **Home & Discover**: Responsive grids for personalized top picks, playlists, new releases, and top artists, with right-click glass context menus to save, queue, add to playlists, or remove tracks from your Home list.
+- **Instant & Full Search**: Keyboard-driven live search modal (`Ctrl+F`) with sanitized query handling plus categorized full search results for songs, albums, playlists, and artists.
+- **Saved Collection & Custom Playlists**: Local SQLite persistence for saved tracks, albums, and custom playlists (create, edit, add/remove tracks), plus image and lyrics disk/LRU caching.
 
 ### Playback, Crossfade & System Integration
 - **Pure-Rust Streaming**: Resolves M4A/AAC streams using pure-Rust InnerTube extraction and `rustypipe` with automatic chunked range retries and an optional `yt-dlp` fallback.
@@ -25,17 +25,20 @@ Echo brings native GPU-rendered playback, real-time audio-reactive shaders, and 
 
 ### Expanded & Fullscreen Player
 - **Split Expanded View**: Balanced two-column workspace pairing the `540px` album cover on the left with interactive `UP NEXT` queue and `LYRICS` tabs on the right.
-- **Fullscreen Focus Mode**: Hover over the album cover and click the bottom-right corner button to hide the top and bottom navigation bars, keep the queue and lyrics panels interactive, and display track metadata, seek bar, and transport controls directly beneath the cover art.
+- **Fullscreen Focus Mode**: Hover over the album cover and click the bottom-right corner button to hide the top and bottom navigation bars, keep the queue and lyrics panels interactive, display track metadata, seek bar, and transport controls directly beneath the cover art, and keep the screen awake with an auto-hiding cursor.
+
+### Karaoke Vocal Removal Suite
+- **4 Vocal-Removal Methods**: Switch seamlessly from the lyrics toolbar between **AI MDX-Net** (`UVR-MDX-NET-Inst_HQ_3.onnx` via ONNX Runtime DirectML / CPU), **YouTube Music Instrumental** (auto-match and interactive instrumental browser), **Spectral Center-Cancel DSP**, and **Classic Mid-Side DSP**.
 
 ### Synchronized Lyrics & Featured Themes
-- **Multi-Source Priority**: Fetches rich syllable/word (`TTML`), enhanced LRC, line-synced, and plain lyrics from **Better Lyrics Unison**, **Better Lyrics**, and **LRCLIB** in a customizable fallback order.
-- **Karaoke & Motion**: Smooth active-line transitions, sub-pixel feathered word sweep with configurable glow, gentle optional Letter Wave motion, background vocal display, optional translation/romanization, and timing sync offset (`-2.00s` to `+2.00s` in `0.25s` steps).
+- **Multi-Library Lyrics Picker**: Search and switch between **Better Lyrics Unison**, **Better Lyrics API**, **LRCLIB**, **NetEase**, and **YouTube Music**, with custom title/artist override and timing sync offset (`-2.00s` to `+2.00s` in `0.25s` steps).
+- **Karaoke & Motion**: Smooth active-line transitions, sub-pixel feathered word sweep with configurable glow, gentle optional Letter Wave motion, background vocal display, and optional translation/romanization.
 - **Centered Viewport & Auto-Scroll Recovery**: Keeps active lyrics vertically centered in the viewport and displays a `"Resume auto-scroll"` button whenever you manually scroll through lyrics.
 - **7 Featured Themes**: `Default`, `HDR`, `Spotlight`, `Minimal`, `Apple Music`, `Dynamic Background`, and `Lucid`.
 
 ### Audio-Reactive Background & Customization
 - **Dynamic Ambient Backdrop**: Rotating blurred album-art shader with translucent frosted top navigation and playback bars.
-- **Tabbed Settings Panel**: Organized into `General`, `Look`, `Motion`, `Audio`, `Lyrics`, and `Display` tabs, including live audio beat reactivity, blur/warp/saturation/dithering sliders, JSON preferences Import/Export/Reset, and UI scale presets (`65%`, `78%`, `90%`, `100%`, `115%`).
+- **Seekbar & UI Controls**: Customizable seekbar color accents, glass context menus across Home/Saved/Queue, and tabbed Settings (`General`, `Look`, `Motion`, `Audio`, `Lyrics`, `Display`, `About`) with live audio beat reactivity, blur/warp/saturation/dithering sliders, JSON preferences Import/Export/Reset, and UI scale presets (`65%`, `78%`, `90%`, `100%`, `115%`).
 
 ## Keyboard Shortcuts
 
@@ -84,15 +87,21 @@ cargo run
 - **[GPUI](https://www.gpui.rs)** (`0.2.2`, Apache-2.0) by Zed Industries - GPU-accelerated desktop UI framework
 - **[rustypipe](https://crates.io/crates/rustypipe)** (`0.11`, GPL-3.0) - Pure-Rust YouTube / YouTube Music InnerTube client
 - **[rodio](https://crates.io/crates/rodio)** (`0.23`) - Audio playback and mixing pipeline
+- **[ort](https://crates.io/crates/ort)** (`2.0.0-rc.15`) - ONNX Runtime bindings for DirectML / CPU AI vocal separation
+- **[rustfft](https://crates.io/crates/rustfft)** (`6`) - Fast Fourier Transform for STFT/ISTFT DSP and stem separation
 - **[souvlaki](https://crates.io/crates/souvlaki)** (`0.9`) - Windows SMTC media key integration
 - **[rusqlite](https://crates.io/crates/rusqlite)** (`0.43`) - Bundled SQLite persistence layer
-- **Additional crates**: `tokio`, `reqwest`, `image`, `quick-xml`, `lru`, `serde`, `serde_json`, `directories`, `windows-sys`, `anyhow`, `thiserror`, `tracing`
+- **[windows-sys](https://crates.io/crates/windows-sys)** (`0.59`) - Win32 API bindings
+- **Additional crates**: `tokio`, `reqwest`, `image`, `quick-xml`, `zip`, `lru`, `serde`, `serde_json`, `directories`, `anyhow`, `thiserror`, `tracing`, `parking_lot`
 
-### Lyrics APIs & Design Credits
+### AI Models, Lyrics APIs & Design Credits
+- **[UVR-MDX-NET](https://github.com/TRvlvr/model_repo)** (`UVR-MDX-NET-Inst_HQ_3.onnx`) & **Microsoft.ML.OnnxRuntime.DirectML** - Optional AI instrumental stem separation
 - **[Better Lyrics](https://github.com/boidushya/better-lyrics)** & **[Unison](https://unison.betterlyrics.org)** - Inspiration for the lyrics synchronization UI, shader settings UX, and TTML/word-sync API support. All rendering, shaders, and animation logic in Echo are implemented cleanly from scratch in Rust and GPUI with zero copied code.
 - **Featured Theme Inspirations**: `BetterLyrics` (`Default`, `HDR`, `Spotlight`), `Semicolonhope` (`Minimal`), `tposejank` (`Apple Music`), `chengggit` (`Dynamic Background`), and `drago-oo` (`Lucid`).
-- **[LRCLIB](https://lrclib.net)** - Synchronized and plain lyrics API fallback.
+- **[LRCLIB](https://lrclib.net)** & **NetEase** - Synchronized and plain lyrics API sources.
 - **[yt-dlp](https://github.com/yt-dlp/yt-dlp)** - Optional external fallback stream extractor.
+
+See [CREDITS.md](CREDITS.md) for full author, license, and dependency attributions.
 
 ## Disclaimer
 

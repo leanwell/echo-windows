@@ -94,6 +94,8 @@ pub struct ExpandedScrollHandles {
     pub line_transition_at: Instant,
     pub lyrics_picker_open: Rc<Cell<bool>>,
     pub karaoke_popover_open: Rc<Cell<bool>>,
+    pub suppress_next_picker_click: Rc<Cell<bool>>,
+    pub suppress_next_karaoke_click: Rc<Cell<bool>>,
     pub karaoke_ytm_browser_open: Rc<Cell<bool>>,
     pub lyrics_topbar_hovered: Rc<Cell<bool>>,
     pub lyrics_title_input: Option<Entity<SearchInput>>,
@@ -148,6 +150,8 @@ impl ExpandedScrollHandles {
             line_transition_at: Instant::now(),
             lyrics_picker_open: Rc::new(Cell::new(false)),
             karaoke_popover_open: Rc::new(Cell::new(false)),
+            suppress_next_picker_click: Rc::new(Cell::new(false)),
+            suppress_next_karaoke_click: Rc::new(Cell::new(false)),
             karaoke_ytm_browser_open: Rc::new(Cell::new(false)),
             lyrics_topbar_hovered: Rc::new(Cell::new(false)),
             lyrics_title_input: None,
@@ -2292,6 +2296,8 @@ fn render_lyrics(
             let picker_open = handles.lyrics_picker_open.get();
             let picker_toggle_cell = handles.lyrics_picker_open.clone();
             let karaoke_pop_reset = handles.karaoke_popover_open.clone();
+            let suppress_picker_down = handles.suppress_next_picker_click.clone();
+            let suppress_picker_click = handles.suppress_next_picker_click.clone();
             let notify_picker = on_notify.clone();
 
             div()
@@ -2361,7 +2367,16 @@ fn render_lyrics(
                                 .text_size(s(13.5, scale))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text_primary())
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    suppress_picker_down.set(picker_open);
+                                })
                                 .on_click(move |_, _, cx| {
+                                    if suppress_picker_click.replace(false) {
+                                        picker_toggle_cell.set(false);
+                                        notify_picker(cx);
+                                        return;
+                                    }
                                     let next = !picker_toggle_cell.get();
                                     picker_toggle_cell.set(next);
                                     if next {
@@ -2853,6 +2868,8 @@ fn render_lyrics_library_picker(
     let title_input = handles.lyrics_title_input.as_ref();
     let artist_input = handles.lyrics_artist_input.as_ref();
     let picker_cell = handles.lyrics_picker_open.clone();
+    let dismiss_picker_cell = handles.lyrics_picker_open.clone();
+    let dismiss_picker_notify = on_notify.clone();
     let body_max_h = (max_h_px - sf(60.0, scale)).max(sf(120.0, scale));
 
     div()
@@ -2869,6 +2886,12 @@ fn render_lyrics_library_picker(
         .border_color(theme::glass_rim_border())
         .shadow(vec![theme::glass_shadow(scale)])
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down_out(move |_, _, cx| {
+            if dismiss_picker_cell.replace(false) {
+                dismiss_picker_notify(cx);
+            }
+        })
         .flex()
         .flex_col()
         .gap(s(10.0, scale))
@@ -3255,6 +3278,11 @@ fn render_lyrics_top_bar(
     let pop_for_mic_rmb = handles.karaoke_popover_open.clone();
     let picker_for_pill = handles.lyrics_picker_open.clone();
     let picker_for_mic = handles.lyrics_picker_open.clone();
+    let suppress_picker_down = handles.suppress_next_picker_click.clone();
+    let suppress_picker_click = handles.suppress_next_picker_click.clone();
+    let suppress_karaoke_down = handles.suppress_next_karaoke_click.clone();
+    let suppress_karaoke_click = handles.suppress_next_karaoke_click.clone();
+    let suppress_karaoke_rmb = handles.suppress_next_karaoke_click.clone();
     let notify_picker_btn = on_notify.clone();
     let notify_pop_pill = on_notify.clone();
     let notify_mic_rmb = on_notify.clone();
@@ -3362,11 +3390,17 @@ fn render_lyrics_top_bar(
                                     .tooltip(move |_, cx| {
                                         theme::TooltipPill::build(tip.clone(), scale, cx)
                                     })
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                         cx.stop_propagation();
+                                        suppress_picker_down.set(picker_open);
                                     })
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
+                                        if suppress_picker_click.replace(false) {
+                                            picker_toggle_cell.set(false);
+                                            notify_picker_btn(cx);
+                                            return;
+                                        }
                                         let next = !picker_toggle_cell.get();
                                         picker_toggle_cell.set(next);
                                         if next {
@@ -3399,6 +3433,8 @@ fn render_lyrics_top_bar(
                                 let pop_cell = pop_toggle_cell.clone();
                                 let p_cell = picker_for_pill.clone();
                                 let n_pill = notify_pop_pill.clone();
+                                let s_down = suppress_karaoke_down.clone();
+                                let s_click = suppress_karaoke_click.clone();
                                 r.child({
                                     let pill = div()
                                         .id("lyrics-karaoke-status-pill")
@@ -3418,11 +3454,17 @@ fn render_lyrics_top_bar(
                                                 cx,
                                             )
                                         })
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                             cx.stop_propagation();
+                                            s_down.set(karaoke_popover_open);
                                         })
                                         .on_click(move |_, _, cx| {
                                             cx.stop_propagation();
+                                            if s_click.replace(false) {
+                                                pop_cell.set(false);
+                                                n_pill(cx);
+                                                return;
+                                            }
                                             let next = !pop_cell.get();
                                             pop_cell.set(next);
                                             if next {
@@ -3479,7 +3521,8 @@ fn render_lyrics_top_bar(
                                     })
                                     .on_mouse_down(MouseButton::Right, move |_, _, cx| {
                                         cx.stop_propagation();
-                                        let next = !pop_for_mic_rmb.get();
+                                        suppress_karaoke_rmb.set(false);
+                                        let next = !karaoke_popover_open;
                                         pop_for_mic_rmb.set(next);
                                         if next {
                                             picker_for_mic.set(false);
@@ -3568,6 +3611,8 @@ fn render_karaoke_quick_popover(
     };
 
     let pop_cell = handles.karaoke_popover_open.clone();
+    let dismiss_pop_cell = handles.karaoke_popover_open.clone();
+    let dismiss_pop_notify = on_notify.clone();
     let browser_open = handles.karaoke_ytm_browser_open.get();
     let browser_cell = handles.karaoke_ytm_browser_open.clone();
     let ytm_input = handles.ytm_search_input.clone();
@@ -3622,6 +3667,12 @@ fn render_karaoke_quick_popover(
         .border_color(theme::glass_rim_border())
         .shadow(vec![theme::glass_shadow(scale)])
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down_out(move |_, _, cx| {
+            if dismiss_pop_cell.replace(false) {
+                dismiss_pop_notify(cx);
+            }
+        })
         .flex()
         .flex_col()
         .gap(s(8.0, scale))

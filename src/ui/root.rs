@@ -3021,13 +3021,13 @@ fn render_settings_about_tab(
                     div()
                         .text_size(s(11.0, scale))
                         .text_color(theme::text_secondary())
-                        .child("Built with GPUI, rustypipe, rodio, souvlaki, and rusqlite."),
+                        .child("Built with GPUI, rustypipe, rodio, ort (ONNX Runtime DirectML), rustfft, souvlaki, rusqlite, and windows-sys."),
                 )
                 .child(
                     div()
                         .text_size(s(11.0, scale))
                         .text_color(theme::text_muted())
-                        .child("Lyrics and media tools: Better Lyrics, Unison, LRCLIB, yt-dlp."),
+                        .child("AI & media tools: UVR-MDX-NET (Ultimate Vocal Remover), Better Lyrics, Unison, LRCLIB, NetEase, and yt-dlp."),
                 ),
         )
         .into_any_element()

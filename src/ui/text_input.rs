@@ -17,11 +17,37 @@ type ChangeCallback = Rc<dyn Fn(&str, &mut Window, &mut Context<SearchInput>)>;
 type EscapeCallback = Rc<dyn Fn(&mut Window, &mut Context<SearchInput>)>;
 type ClickCallback = Rc<dyn Fn(&mut Window, &mut Context<SearchInput>)>;
 
+pub const DEFAULT_MAX_INPUT_CHARS: usize = 200;
+
+fn is_disallowed_input_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Strips control characters, NUL bytes, zero-width characters, and Unicode bidi overrides.
+pub fn sanitize_input_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| !is_disallowed_input_char(*ch))
+        .collect()
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
 pub struct SearchInput {
     pub value: String,
     pub placeholder: SharedString,
     pub ui_scale: f32,
     pub compact: bool,
+    pub max_len: usize,
     pub focus_handle: FocusHandle,
     pub on_change: Option<ChangeCallback>,
     pub on_submit: Option<SubmitCallback>,
@@ -42,6 +68,7 @@ impl SearchInput {
             placeholder: "Search songs, albums, artists...".into(),
             ui_scale: DEFAULT_UI_SCALE,
             compact: false,
+            max_len: DEFAULT_MAX_INPUT_CHARS,
             focus_handle: cx.focus_handle(),
             on_change: None,
             on_submit: None,
@@ -61,7 +88,9 @@ impl SearchInput {
     }
 
     pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
-        self.value = text.into();
+        let raw = text.into();
+        let clean = sanitize_input_text(&raw);
+        self.value = truncate_chars(&clean, self.max_len);
         self.cursor = self.value.len();
         self.selection_anchor = None;
         self.scroll_x.set(0.0);
@@ -94,11 +123,19 @@ impl SearchInput {
         }
     }
 
-    fn replace_selection(&mut self, inserted: &str) {
-        self.delete_selection();
+    fn replace_selection(&mut self, inserted: &str) -> bool {
+        let deleted = self.delete_selection();
+        let clean = sanitize_input_text(inserted);
+        let current_chars = self.value.chars().count();
+        let remaining = self.max_len.saturating_sub(current_chars);
+        let bounded = truncate_chars(&clean, remaining);
+        if bounded.is_empty() {
+            return deleted;
+        }
         let idx = self.cursor.min(self.value.len());
-        self.value.insert_str(idx, inserted);
-        self.cursor = idx + inserted.len();
+        self.value.insert_str(idx, &bounded);
+        self.cursor = idx + bounded.len();
+        true
     }
 
     fn prev_char_boundary(&self, idx: usize) -> usize {
@@ -218,13 +255,10 @@ impl SearchInput {
         if mods.control && key.eq_ignore_ascii_case("v") {
             if let Some(item) = cx.read_from_clipboard()
                 && let Some(text) = item.text()
+                && self.replace_selection(&text)
             {
-                let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-                if !clean.is_empty() || self.selected_range().is_some() {
-                    self.replace_selection(&clean);
-                    self.notify_change(window, cx);
-                    cx.notify();
-                }
+                self.notify_change(window, cx);
+                cx.notify();
             }
             cx.stop_propagation();
             return;
@@ -306,11 +340,11 @@ impl SearchInput {
             && !mods.alt
             && !mods.platform
             && let Some(key_char) = &event.keystroke.key_char
-            && !key_char.chars().any(char::is_control)
         {
-            self.replace_selection(key_char);
-            self.notify_change(window, cx);
-            cx.notify();
+            if self.replace_selection(key_char) {
+                self.notify_change(window, cx);
+                cx.notify();
+            }
             cx.stop_propagation();
         }
     }

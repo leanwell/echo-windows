@@ -108,7 +108,7 @@ fn render_home(
             } else {
                 let cards = tracks
                     .iter()
-                    .map(|track| track_to_card(state_entity, track, &on_open_menu, cx))
+                    .map(|track| track_to_card(state_entity, track, &on_open_menu, true, cx))
                     .collect();
                 SectionStatus::Ready(cards)
             }
@@ -311,7 +311,7 @@ fn render_saved(
         let cards = state
             .saved_tracks
             .iter()
-            .map(|track| track_to_card(state_entity, track, &on_open_menu, cx))
+            .map(|track| track_to_card(state_entity, track, &on_open_menu, false, cx))
             .collect();
         SectionStatus::Ready(cards)
     };
@@ -1025,6 +1025,7 @@ fn track_to_card(
     state_entity: &Entity<EchoState>,
     track: &Track,
     on_open_menu: &OpenContextMenuFn,
+    allow_remove_from_home: bool,
     cx: &App,
 ) -> CarouselCardData {
     let state = state_entity.read(cx);
@@ -1069,6 +1070,16 @@ fn track_to_card(
                 }),
             }];
             append_playlist_menu_items(&mut items, &entity_for_menu, &track_queue, cx);
+            if allow_remove_from_home {
+                let r_entity = entity_for_menu.clone();
+                let r_track_id = track_queue.id.clone();
+                items.push(ContextMenuItem {
+                    label: "Remove from list".into(),
+                    on_click: Box::new(move |cx| {
+                        r_entity.update(cx, |s, cx| s.remove_home_track(&r_track_id, cx));
+                    }),
+                });
+            }
             menu_cb(
                 ContextMenuRequest {
                     title: title.clone(),

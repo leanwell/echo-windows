@@ -17,6 +17,63 @@ use tokio::sync::RwLock;
 use crate::error::YtmError;
 use crate::models::{AlbumItem, ArtistItem, SearchResults, Track};
 
+pub const MAX_SEARCH_QUERY_CHARS: usize = 160;
+
+fn is_disallowed_query_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Sanitizes search input by removing control/bidi/zero-width characters, collapsing
+/// whitespace runs to single spaces, trimming, and capping length to `MAX_SEARCH_QUERY_CHARS`.
+pub fn sanitize_search_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_SEARCH_QUERY_CHARS * 4));
+    let mut char_count = 0usize;
+    let mut prev_space = true;
+
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !prev_space && char_count < MAX_SEARCH_QUERY_CHARS {
+                out.push(' ');
+                char_count += 1;
+                prev_space = true;
+            }
+            continue;
+        }
+        if is_disallowed_query_char(ch) {
+            continue;
+        }
+        if char_count >= MAX_SEARCH_QUERY_CHARS {
+            break;
+        }
+        out.push(ch);
+        char_count += 1;
+        prev_space = false;
+    }
+
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Validates YouTube video IDs before interpolating into external URLs or CLI arguments.
+pub fn is_safe_video_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 #[derive(Clone, Debug)]
 pub struct ResolvedStream {
     pub url: String,
@@ -131,10 +188,11 @@ impl YouTubeMusicService {
     }
 
     pub async fn search(&self, query_text: &str) -> Result<SearchResults, YtmError> {
-        let trimmed = query_text.trim();
-        if trimmed.is_empty() {
+        let sanitized = sanitize_search_query(query_text);
+        if sanitized.is_empty() {
             return Ok(SearchResults::default());
         }
+        let trimmed = sanitized.as_str();
 
         let q = self.client.query();
         let (songs_res, albums_res, playlists_res, artists_res) = tokio::join!(
@@ -199,9 +257,11 @@ impl YouTubeMusicService {
         limit: usize,
     ) -> Result<Vec<Track>, YtmError> {
         let q = self.client.query();
-        let custom = custom_query.map(str::trim).filter(|s| !s.is_empty());
+        let sanitized_custom = custom_query
+            .map(sanitize_search_query)
+            .filter(|s| !s.is_empty());
 
-        let mut tracks: Vec<Track> = if let Some(query_text) = custom {
+        let mut tracks: Vec<Track> = if let Some(query_text) = sanitized_custom.as_deref() {
             q.music_search_tracks(query_text)
                 .await
                 .map_err(|e| YtmError::Request(e.to_string()))?
@@ -787,6 +847,10 @@ fn select_best_audio_url(
 async fn resolve_with_yt_dlp(video_id: &str) -> Result<ResolvedStream, YtmError> {
     const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+    if !is_safe_video_id(video_id) {
+        return Err(YtmError::Fallback("invalid video id".to_string()));
+    }
+
     let url = format!("https://music.youtube.com/watch?v={video_id}");
     tracing::info!("resolving stream via yt-dlp for {video_id}");
     let mut cmd = tokio::process::Command::new("yt-dlp");
@@ -801,6 +865,7 @@ async fn resolve_with_yt_dlp(video_id: &str) -> Result<ResolvedStream, YtmError>
         "%(filesize,filesize_approx)s",
         "--no-playlist",
         "--no-warnings",
+        "--",
         &url,
     ])
     .stdin(Stdio::null())
@@ -1128,7 +1193,8 @@ pub(crate) fn score_instrumental_candidate(
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_player_id, extract_signature_timestamp, extract_year, parse_content_range_total,
+        MAX_SEARCH_QUERY_CHARS, extract_player_id, extract_signature_timestamp, extract_year,
+        is_safe_video_id, parse_content_range_total, sanitize_search_query,
         score_instrumental_candidate, upgrade_artwork_url,
     };
     use crate::models::Track;
@@ -1203,5 +1269,29 @@ mod tests {
         assert!(s_exact > s_slowed);
         assert!(s_exact > s_wrong);
         assert!(s_exact > s_cover);
+    }
+
+    #[test]
+    fn sanitizes_search_queries_and_strips_injection_control_chars() {
+        let sql_payload = "lofi'; DROP TABLE saved_tracks; --";
+        assert_eq!(sanitize_search_query(sql_payload), sql_payload);
+
+        let dirty = "  hello\0\u{202E}   world\n\t\u{FEFF}test  ";
+        assert_eq!(sanitize_search_query(dirty), "hello world test");
+
+        let long = "a".repeat(MAX_SEARCH_QUERY_CHARS + 50);
+        let sanitized = sanitize_search_query(&long);
+        assert_eq!(sanitized.chars().count(), MAX_SEARCH_QUERY_CHARS);
+    }
+
+    #[test]
+    fn validates_video_ids() {
+        assert!(is_safe_video_id("dQw4w9WgXcQ"));
+        assert!(is_safe_video_id("abc_123-XYZ"));
+        assert!(!is_safe_video_id(""));
+        assert!(!is_safe_video_id("-badFlag"));
+        assert!(!is_safe_video_id("abc&calc.exe"));
+        assert!(!is_safe_video_id("abc def"));
+        assert!(!is_safe_video_id(&"a".repeat(65)));
     }
 }

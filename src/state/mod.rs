@@ -931,7 +931,7 @@ impl EchoState {
     }
 
     pub fn request_live_search(&mut self, query: String, cx: &mut Context<Self>) {
-        let trimmed = query.trim().to_string();
+        let trimmed = crate::services::ytm::sanitize_search_query(&query);
         self.live_search_query = trimmed.clone();
         self.live_search_seq = self.live_search_seq.wrapping_add(1);
         let seq = self.live_search_seq;
@@ -995,17 +995,21 @@ impl EchoState {
             rt,
             async move {
                 let history = store.top_played_tracks(5).unwrap_or_default();
+                let dismissed = store.list_dismissed_home_tracks().unwrap_or_default();
                 let feeds = ytm.fetch_home_feeds().await;
-                (history, feeds)
+                (history, dismissed, feeds)
             },
             cx,
-            |state, (history, res), cx| match res {
+            |state, (history, dismissed, res), cx| match res {
                 Ok((ytm_tracks, playlists)) => {
-                    let mut blended = history;
+                    let mut blended: Vec<Track> = history
+                        .into_iter()
+                        .filter(|t| !dismissed.contains(&t.id))
+                        .collect();
                     let mut seen: HashSet<String> =
                         blended.iter().map(|t| t.id.clone()).collect();
                     for t in ytm_tracks {
-                        if seen.insert(t.id.clone()) {
+                        if !dismissed.contains(&t.id) && seen.insert(t.id.clone()) {
                             blended.push(t);
                         }
                     }
@@ -1015,8 +1019,12 @@ impl EchoState {
                     cx.notify();
                 }
                 Err(err) => {
-                    if !history.is_empty() {
-                        state.home_picks = LoadState::Loaded(history);
+                    let filtered: Vec<Track> = history
+                        .into_iter()
+                        .filter(|t| !dismissed.contains(&t.id))
+                        .collect();
+                    if !filtered.is_empty() {
+                        state.home_picks = LoadState::Loaded(filtered);
                     } else {
                         state.home_picks = LoadState::Error(err.to_string());
                     }
@@ -1025,6 +1033,16 @@ impl EchoState {
                 }
             },
         );
+    }
+
+    pub fn remove_home_track(&mut self, track_id: &str, cx: &mut Context<Self>) {
+        if let LoadState::Loaded(tracks) = &mut self.home_picks {
+            tracks.retain(|t| t.id != track_id);
+        }
+        let _ = self.services.store.remove_play_history(track_id);
+        let _ = self.services.store.dismiss_home_track(track_id);
+        self.show_toast("Removed from list", cx);
+        cx.notify();
     }
 
     pub fn load_discover(&mut self, cx: &mut Context<Self>) {
@@ -1056,7 +1074,8 @@ impl EchoState {
     }
 
     pub fn record_search_history(&mut self, query: &str) {
-        let trimmed = query.trim();
+        let sanitized = crate::services::ytm::sanitize_search_query(query);
+        let trimmed = sanitized.as_str();
         if trimmed.is_empty() {
             return;
         }
@@ -1112,7 +1131,7 @@ impl EchoState {
     }
 
     pub fn submit_search(&mut self, query: String, cx: &mut Context<Self>) {
-        let trimmed = query.trim().to_string();
+        let trimmed = crate::services::ytm::sanitize_search_query(&query);
         self.search_query = trimmed.clone();
         if trimmed.is_empty() {
             return;
@@ -2426,7 +2445,7 @@ impl EchoState {
         let artist = track.artist.clone();
         let dur = track.duration_secs;
         let query_clean = custom_query
-            .map(|q| q.trim().to_string())
+            .map(|q| crate::services::ytm::sanitize_search_query(&q))
             .filter(|q| !q.is_empty());
 
         self.spawn_tokio(
@@ -2929,8 +2948,12 @@ impl EchoState {
                 LyricsFetchOptions {
                     force_refresh: true,
                     target_source,
-                    custom_title: custom_title.filter(|s| !s.trim().is_empty()),
-                    custom_artist: custom_artist.filter(|s| !s.trim().is_empty()),
+                    custom_title: custom_title
+                        .map(|s| crate::services::ytm::sanitize_search_query(&s))
+                        .filter(|s| !s.is_empty()),
+                    custom_artist: custom_artist
+                        .map(|s| crate::services::ytm::sanitize_search_query(&s))
+                        .filter(|s| !s.is_empty()),
                 },
                 cx,
             );
