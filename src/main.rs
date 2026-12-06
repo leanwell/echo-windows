@@ -21,7 +21,6 @@ use crate::actions::register_keybindings;
 use crate::assets::EchoAssets;
 use crate::services::audio::AudioHandle;
 use crate::services::lyrics::LyricsService;
-use crate::services::smtc::WindowsSmtc;
 use crate::services::stem_separator::StemSeparatorService;
 use crate::services::storage::{ImageCache, LocalStore, app_cache_dir};
 use crate::services::ytm::YouTubeMusicService;
@@ -61,6 +60,7 @@ fn main() {
 
     let cache_dir = app_cache_dir();
     let _ = std::fs::create_dir_all(&cache_dir);
+    crate::services::smtc::register_windows_app_identity(&cache_dir);
 
     let ytm = Arc::new(
         YouTubeMusicService::new(Some(&cache_dir))
@@ -74,7 +74,6 @@ fn main() {
     let audio = AudioHandle::spawn(audio_runtime, audio_tx);
 
     let (smtc_tx, smtc_rx) = mpsc::unbounded_channel();
-    let smtc = WindowsSmtc::new(smtc_tx);
 
     let services = Services {
         runtime,
@@ -84,7 +83,9 @@ fn main() {
         store,
         images,
         audio,
-        smtc,
+        smtc_tx,
+        smtc: None,
+        taskbar: None,
     };
 
     Application::new()

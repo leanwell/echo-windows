@@ -399,6 +399,17 @@ impl EchoApp {
             state_obs.update(cx, |s, cx| s.set_window_focused(active, cx));
         });
 
+        let native_hwnd = match raw_window_handle::HasWindowHandle::window_handle(window) {
+            Ok(handle) => match handle.as_raw() {
+                raw_window_handle::RawWindowHandle::Win32(win32) => win32.hwnd.get(),
+                _ => 0,
+            },
+            Err(_) => 0,
+        };
+        state.update(cx, |s, _| {
+            s.attach_native_window(native_hwnd);
+        });
+
         Self {
             state,
             search_input,

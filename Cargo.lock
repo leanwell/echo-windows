@@ -1676,6 +1676,7 @@ dependencies = [
  "ort",
  "parking_lot 0.13.0",
  "quick-xml 0.42.0",
+ "raw-window-handle",
  "reqwest",
  "rodio",
  "rusqlite",

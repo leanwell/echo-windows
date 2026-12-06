@@ -1246,6 +1246,7 @@ fn run_audio_worker(
     let mut volume: f32 = 0.85;
     let mut crossfade_enabled = false;
     let mut crossfade_intensity: f32 = 0.50;
+    let mut power_guard = crate::services::power::PlaybackPowerGuard::new();
 
     loop {
         let timeout = if fading_out.is_some() || fade_in.is_some() {
@@ -1559,7 +1560,12 @@ fn run_audio_worker(
                 });
             }
         }
+
+        let is_actively_playing =
+            active.as_ref().is_some_and(|s| !s.is_paused) || fading_out.is_some();
+        power_guard.set_playing(is_actively_playing);
     }
+    power_guard.set_playing(false);
 }
 
 struct ChunkStore {

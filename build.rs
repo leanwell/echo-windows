@@ -11,6 +11,7 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let ico_path = manifest_dir.join("assets").join("echo.ico");
     println!("cargo:rerun-if-changed={}", ico_path.display());
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     if !ico_path.exists() {
         panic!("Missing Windows icon file at {}", ico_path.display());
@@ -20,9 +21,52 @@ fn main() {
     let rc_path = out_dir.join("echo.rc");
     let res_path = out_dir.join("echo.res");
 
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
+    let mut ver_parts = pkg_ver
+        .split('.')
+        .filter_map(|p| p.parse::<u16>().ok())
+        .collect::<Vec<_>>();
+    while ver_parts.len() < 4 {
+        ver_parts.push(0);
+    }
+    let ver_comma = format!(
+        "{},{},{},{}",
+        ver_parts[0], ver_parts[1], ver_parts[2], ver_parts[3]
+    );
+    let ver_str = format!("{pkg_ver}.0");
+
     let escaped_ico = ico_path.to_string_lossy().replace('\\', "\\\\");
     // GPUI loads Resource ID 1 via LoadImageW(..., PCWSTR(1 as _), IMAGE_ICON, ...).
-    let rc_contents = format!("1 ICON \"{escaped_ico}\"\n");
+    // Include VERSIONINFO so Windows Explorer and SMTC resolve ProductName / FileDescription = "Echo".
+    let rc_contents = format!(
+        "1 ICON \"{escaped_ico}\"\n\
+1 VERSIONINFO\n\
+FILEVERSION {ver_comma}\n\
+PRODUCTVERSION {ver_comma}\n\
+FILEFLAGSMASK 0x3fL\n\
+FILEFLAGS 0x0L\n\
+FILEOS 0x40004L\n\
+FILETYPE 0x1L\n\
+FILESUBTYPE 0x0L\n\
+BEGIN\n\
+    BLOCK \"StringFileInfo\"\n\
+    BEGIN\n\
+        BLOCK \"040904B0\"\n\
+        BEGIN\n\
+            VALUE \"FileDescription\", \"Echo\"\n\
+            VALUE \"FileVersion\", \"{ver_str}\"\n\
+            VALUE \"InternalName\", \"echo\"\n\
+            VALUE \"OriginalFilename\", \"echo.exe\"\n\
+            VALUE \"ProductName\", \"Echo\"\n\
+            VALUE \"ProductVersion\", \"{ver_str}\"\n\
+        END\n\
+    END\n\
+    BLOCK \"VarFileInfo\"\n\
+    BEGIN\n\
+        VALUE \"Translation\", 0x0409, 1200\n\
+    END\n\
+END\n"
+    );
     fs::write(&rc_path, rc_contents).expect("failed to write echo.rc");
 
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();

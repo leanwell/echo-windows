@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, RenderImage, Task};
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::models::{
     AlbumItem, AmbientPalette, ArtistDetail, ArtistItem, CustomPlaylist, EchoPreferencesExport,
@@ -22,6 +22,7 @@ use crate::services::stem_separator::StemSeparatorService;
 use crate::services::storage::{
     ImageCache, LocalStore, build_frosted_backdrop, build_shader_frames,
 };
+use crate::services::taskbar::WindowsTaskbar;
 use crate::services::ytm::YouTubeMusicService;
 
 pub struct Services {
@@ -32,7 +33,9 @@ pub struct Services {
     pub store: Arc<LocalStore>,
     pub images: Arc<ImageCache>,
     pub audio: AudioHandle,
+    pub smtc_tx: UnboundedSender<SmtcAction>,
     pub smtc: Option<WindowsSmtc>,
+    pub taskbar: Option<WindowsTaskbar>,
 }
 
 impl Drop for Services {
@@ -410,6 +413,7 @@ pub struct EchoState {
     pub prev_cover_blurred_frames: Option<Arc<RenderImage>>,
     pub active_cover_source: Option<Arc<image::DynamicImage>>,
     pub active_cover_luminance: f32,
+    pub active_smtc_cover_path: Option<std::path::PathBuf>,
     pub audio_level: f32,
     pub beat_pulse: f32,
     pub shader_transition_gen: u64,
@@ -657,6 +661,7 @@ impl EchoState {
             prev_cover_blurred_frames: None,
             active_cover_source: None,
             active_cover_luminance: 0.0,
+            active_smtc_cover_path: None,
             audio_level: 0.0,
             beat_pulse: 0.0,
             shader_transition_gen: 0,
@@ -693,6 +698,38 @@ impl EchoState {
         state.load_home(cx);
         state.load_discover(cx);
         state
+    }
+
+    pub fn attach_native_window(&mut self, hwnd: isize) {
+        self.services.smtc = WindowsSmtc::attach_to_hwnd(hwnd, self.services.smtc_tx.clone());
+        self.services.taskbar = WindowsTaskbar::new(hwnd, self.services.smtc_tx.clone());
+        if let Some(track) = self.current_track().cloned() {
+            let active = self.is_playing || self.is_buffering;
+            let pos = self.position_ms;
+            let cover = self.active_smtc_cover_path.clone();
+            if let Some(smtc) = &mut self.services.smtc {
+                smtc.update_metadata(&track, cover.as_deref());
+                smtc.update_playback(active, Some(pos));
+            }
+        }
+        self.sync_taskbar_state();
+    }
+
+    fn sync_taskbar_state(&mut self) {
+        let track_info = self
+            .current_track()
+            .map(|t| (t.title.clone(), t.artist.clone()));
+        let active = self.is_playing || self.is_buffering;
+        if let Some(taskbar) = &mut self.services.taskbar {
+            match track_info {
+                Some((title, artist)) => {
+                    taskbar.update(true, active, Some(&title), Some(&artist));
+                }
+                None => {
+                    taskbar.update(false, false, None, None);
+                }
+            }
+        }
     }
 
     fn load_frosted_backdrop(&self, cx: &mut Context<Self>) {
@@ -763,6 +800,7 @@ impl EchoState {
                     if let Some(smtc) = &mut self.services.smtc {
                         smtc.update_playback(true, Some(self.position_ms));
                     }
+                    self.sync_taskbar_state();
                     self.sync_lyrics_timer(cx);
                     cx.notify();
                 }
@@ -775,6 +813,7 @@ impl EchoState {
                     if let Some(smtc) = &mut self.services.smtc {
                         smtc.update_playback(false, Some(self.position_ms));
                     }
+                    self.sync_taskbar_state();
                     self.sync_lyrics_timer(cx);
                     cx.notify();
                 }
@@ -817,6 +856,7 @@ impl EchoState {
                         if let Some(smtc) = &mut self.services.smtc {
                             smtc.set_stopped();
                         }
+                        self.sync_taskbar_state();
                         self.sync_lyrics_timer(cx);
                         cx.notify();
                     }
@@ -828,6 +868,7 @@ impl EchoState {
                 self.is_playing = false;
                 self.last_progress_instant = None;
                 self.error_banner = Some(msg);
+                self.sync_taskbar_state();
                 self.sync_lyrics_timer(cx);
                 cx.notify();
             }
@@ -862,10 +903,19 @@ impl EchoState {
                 if let Some(smtc) = &mut self.services.smtc {
                     smtc.set_stopped();
                 }
+                self.sync_taskbar_state();
                 self.sync_lyrics_timer(cx);
                 cx.notify();
             }
             SmtcAction::SeekTo(pos) => self.seek_to(pos, cx),
+            SmtcAction::TaskbarCreated => {
+                let has_track = self.current_track().is_some();
+                let active = self.is_playing || self.is_buffering;
+                if let Some(taskbar) = &mut self.services.taskbar {
+                    taskbar.recreate_buttons(has_track, active);
+                }
+                self.sync_taskbar_state();
+            }
         }
     }
 
@@ -1856,9 +1906,11 @@ impl EchoState {
                 self.active_cover_blurred_frames = None;
                 self.active_cover_source = None;
                 self.active_cover_luminance = 0.0;
+                self.active_smtc_cover_path = None;
                 if let Some(smtc) = &mut self.services.smtc {
                     smtc.set_stopped();
                 }
+                self.sync_taskbar_state();
                 cx.notify();
             }
         } else {
@@ -3359,15 +3411,17 @@ impl EchoState {
         self.active_cover_hi = None;
         self.active_cover_source = None;
         self.active_cover_luminance = 0.0;
+        self.active_smtc_cover_path = None;
 
         let _ = self.services.store.record_play(&track);
         self.home_recently_played.retain(|t| t.id != track.id);
         self.home_recently_played.insert(0, track.clone());
         self.home_recently_played.truncate(12);
         if let Some(smtc) = &mut self.services.smtc {
-            smtc.update_metadata(&track);
-            smtc.update_playback(crossfade_in, Some(0));
+            smtc.update_metadata(&track, None);
+            smtc.update_playback(true, Some(0));
         }
+        self.sync_taskbar_state();
         self.sync_lyrics_timer(cx);
         cx.notify();
 
@@ -3419,6 +3473,11 @@ impl EchoState {
                             changed = true;
                         }
                         if changed {
+                            let updated_track = active.clone();
+                            let cover_path = state.active_smtc_cover_path.clone();
+                            if let Some(smtc) = &mut state.services.smtc {
+                                smtc.update_metadata(&updated_track, cover_path.as_deref());
+                            }
                             cx.notify();
                         }
                     }
@@ -3646,6 +3705,13 @@ impl EchoState {
                     state.active_cover_source = Some(artwork.source_img);
                     state.active_cover_luminance = artwork.cover_luminance;
                     state.ambient_palette = artwork.palette;
+                    state.active_smtc_cover_path = artwork.local_cover_path.clone();
+                    if let (Some(track), Some(smtc)) =
+                        (state.queue.current_track(), &mut state.services.smtc)
+                        && state.active_smtc_cover_path.is_some()
+                    {
+                        smtc.update_metadata(track, state.active_smtc_cover_path.as_deref());
+                    }
                     state.shader_transition_gen = state.shader_transition_gen.wrapping_add(1);
                     let trans_gen = state.shader_transition_gen;
                     let trans_ms = state

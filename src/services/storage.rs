@@ -367,6 +367,7 @@ pub struct ActiveArtwork {
     pub source_img: Arc<DynamicImage>,
     pub cover_luminance: f32,
     pub palette: AmbientPalette,
+    pub local_cover_path: Option<PathBuf>,
 }
 
 impl ImageCache {
@@ -479,9 +480,13 @@ impl ImageCache {
             Some(b) => b,
             None => self.fetch_or_read_disk(url, url).await?,
         };
+        let smtc_disk_dir = self.disk_dir.clone();
+        let smtc_hash = hash_str(&hi_url);
 
         let decoded = tokio::task::spawn_blocking(move || {
             let dyn_img = image::load_from_memory(&bytes).ok()?;
+            let local_cover_path =
+                write_smtc_cover_file(&smtc_disk_dir, smtc_hash, &bytes, &dyn_img);
             let palette = extract_ambient_palette(&dyn_img);
             let cover_luminance = compute_cover_luminance(&dyn_img);
             let hi_img = if dyn_img.width() > 640 || dyn_img.height() > 640 {
@@ -497,6 +502,7 @@ impl ImageCache {
                 source_img: Arc::new(dyn_img),
                 cover_luminance,
                 palette,
+                local_cover_path,
             })
         })
         .await
@@ -505,6 +511,40 @@ impl ImageCache {
         self.memory.lock().put(cache_key, decoded.hi_res.clone());
         Some(decoded)
     }
+}
+
+fn write_smtc_cover_file(
+    disk_dir: &std::path::Path,
+    url_hash: u64,
+    raw_bytes: &[u8],
+    dyn_img: &DynamicImage,
+) -> Option<PathBuf> {
+    if raw_bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        let p = disk_dir.join(format!("smtc_{url_hash:016x}.jpg"));
+        if !p.exists() && fs::write(&p, raw_bytes).is_err() {
+            return None;
+        }
+        return Some(p);
+    }
+    if raw_bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        let p = disk_dir.join(format!("smtc_{url_hash:016x}.png"));
+        if !p.exists() && fs::write(&p, raw_bytes).is_err() {
+            return None;
+        }
+        return Some(p);
+    }
+    let p = disk_dir.join(format!("smtc_{url_hash:016x}.png"));
+    if !p.exists() {
+        let thumb = if dyn_img.width() > 320 || dyn_img.height() > 320 {
+            dyn_img.thumbnail(320, 320)
+        } else {
+            dyn_img.clone()
+        };
+        if thumb.save_with_format(&p, image::ImageFormat::Png).is_err() {
+            return None;
+        }
+    }
+    Some(p)
 }
 
 pub fn build_frosted_backdrop(bytes: &[u8]) -> Option<Arc<RenderImage>> {
