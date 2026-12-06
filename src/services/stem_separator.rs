@@ -50,13 +50,17 @@ fn ort_environment(dll_path: &Path) -> Result<&'static Environment, String> {
     }
 }
 
+struct FftResources {
+    fft: Arc<dyn Fft<f32>>,
+    ifft: Arc<dyn Fft<f32>>,
+    window: Vec<f32>,
+}
+
 pub struct StemSeparatorService {
     models_dir: PathBuf,
     stems_dir: PathBuf,
     session_cache: Mutex<Option<(Session, String)>>,
-    fft: Arc<dyn Fft<f32>>,
-    ifft: Arc<dyn Fft<f32>>,
-    window: Vec<f32>,
+    fft_resources: OnceLock<FftResources>,
 }
 
 impl Default for StemSeparatorService {
@@ -68,25 +72,37 @@ impl Default for StemSeparatorService {
 impl StemSeparatorService {
     pub fn new() -> Self {
         let models_dir = app_data_dir().join("models");
-        let stems_dir = std::env::temp_dir().join("echo-karaoke-stems");
+        let stems_dir = crate::services::temp::karaoke_stems_dir();
         let _ = fs::create_dir_all(&models_dir);
         let _ = fs::create_dir_all(&stems_dir);
-
-        let mut planner = FftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(N_FFT);
-        let ifft = planner.plan_fft_inverse(N_FFT);
-        let window: Vec<f32> = (0..N_FFT)
-            .map(|i| 0.5 * (1.0 - (TAU * i as f32 / N_FFT as f32).cos()))
-            .collect();
 
         Self {
             models_dir,
             stems_dir,
             session_cache: Mutex::new(None),
-            fft,
-            ifft,
-            window,
+            fft_resources: OnceLock::new(),
         }
+    }
+
+    fn fft_resources(&self) -> &FftResources {
+        self.fft_resources.get_or_init(|| {
+            let mut planner = FftPlanner::<f32>::new();
+            let fft = planner.plan_fft_forward(N_FFT);
+            let ifft = planner.plan_fft_inverse(N_FFT);
+            let window: Vec<f32> = (0..N_FFT)
+                .map(|i| 0.5 * (1.0 - (TAU * i as f32 / N_FFT as f32).cos()))
+                .collect();
+            FftResources { fft, ifft, window }
+        })
+    }
+
+    pub fn unload_session(&self) -> bool {
+        self.session_cache.lock().take().is_some()
+    }
+
+    #[allow(dead_code)]
+    pub fn has_loaded_session(&self) -> bool {
+        self.session_cache.lock().is_some()
     }
 
     pub fn model_path(&self) -> PathBuf {
@@ -549,6 +565,10 @@ impl StemSeparatorService {
         fs::rename(&part_path, &final_path).map_err(|e| e.to_string())?;
         let file_len = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
         self.prune_stem_cache(&final_path);
+        crate::services::temp::enforce_dir_size_cap(
+            &self.stems_dir,
+            crate::services::temp::MAX_KARAOKE_STEMS_BYTES,
+        );
         Ok((final_path, file_len, backend))
     }
 
@@ -585,16 +605,17 @@ impl StemSeparatorService {
         fft_buf_r: &mut [Complex<f32>],
         tensor_in: &mut [f32],
     ) {
+        let res = self.fft_resources();
         let plane = DIM_F * DIM_T;
         for t in 0..DIM_T {
             let offset = t * HOP_LENGTH;
             for i in 0..N_FFT {
-                let w = self.window[i];
+                let w = res.window[i];
                 fft_buf_l[i] = Complex::new(padded_l[offset + i] * w, 0.0);
                 fft_buf_r[i] = Complex::new(padded_r[offset + i] * w, 0.0);
             }
-            self.fft.process(fft_buf_l);
-            self.fft.process(fft_buf_r);
+            res.fft.process(fft_buf_l);
+            res.fft.process(fft_buf_r);
 
             for f in 0..DIM_F {
                 let idx = f * DIM_T + t;
@@ -615,6 +636,7 @@ impl StemSeparatorService {
         out_r: &mut [f32],
         scale: f32,
     ) {
+        let res = self.fft_resources();
         let plane = DIM_F * DIM_T;
         let pad_half = N_FFT / 2;
         let total_padded = CHUNK_SAMPLES + N_FFT;
@@ -640,13 +662,13 @@ impl StemSeparatorService {
                     fft_buf_r[N_FFT - f] = rk.conj();
                 }
             }
-            self.ifft.process(fft_buf_l);
-            self.ifft.process(fft_buf_r);
+            res.ifft.process(fft_buf_l);
+            res.ifft.process(fft_buf_r);
 
             let offset = t * HOP_LENGTH;
             let inv_n = scale / N_FFT as f32;
             for i in 0..N_FFT {
-                let w = self.window[i];
+                let w = res.window[i];
                 acc_l[offset + i] += fft_buf_l[i].re * w * inv_n;
                 acc_r[offset + i] += fft_buf_r[i].re * w * inv_n;
                 win_sum[offset + i] += w * w;
@@ -864,5 +886,15 @@ mod tests {
         assert_eq!(decoded.len(), frames * 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazy_fft_init_and_unload_session_noop() {
+        let svc = StemSeparatorService::new();
+        assert!(svc.fft_resources.get().is_none());
+        assert!(!svc.has_loaded_session());
+        assert!(!svc.unload_session());
+        let _ = svc.fft_resources();
+        assert!(svc.fft_resources.get().is_some());
     }
 }

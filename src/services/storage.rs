@@ -2,9 +2,8 @@ use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,8 +21,9 @@ use crate::models::{
     AlbumItem, AmbientPalette, CustomPlaylist, LyricsData, ShaderSettings, Track,
 };
 
-const MAX_MEMORY_IMAGES: usize = 256;
+const MAX_MEMORY_IMAGE_BYTES: usize = 12 * 1024 * 1024;
 const MAX_DISK_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+const SHADER_FRAME_SIZE: u32 = 56;
 static PRUNE_WRITE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 const HOME_FEEDS_CACHE_KEY: &str = "home_feeds_cache";
@@ -117,6 +117,11 @@ impl LocalStore {
             CREATE TABLE IF NOT EXISTS dismissed_home_tracks (
                 track_id TEXT PRIMARY KEY,
                 dismissed_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS motion_art_cache (
+                cache_key TEXT PRIMARY KEY,
+                video_url TEXT,
+                checked_at INTEGER NOT NULL
             );
             ",
         )?;
@@ -352,10 +357,107 @@ impl LocalStore {
         )?;
         Ok(())
     }
+
+    pub fn get_motion_art_cache(
+        &self,
+        key: &str,
+    ) -> Result<Option<MotionArtCacheEntry>, StorageError> {
+        let conn = self.conn.lock();
+        let row: Option<(Option<String>, i64)> = conn
+            .query_row(
+                "SELECT video_url, checked_at FROM motion_art_cache WHERE cache_key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(video_url, checked_at)| match video_url {
+            Some(url) => MotionArtCacheEntry::Hit(url),
+            None => MotionArtCacheEntry::Miss { checked_at },
+        }))
+    }
+
+    pub fn put_motion_art_cache(
+        &self,
+        key: &str,
+        video_url: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let now = unix_now();
+        self.conn.lock().execute(
+            "INSERT OR REPLACE INTO motion_art_cache (cache_key, video_url, checked_at) VALUES (?1, ?2, ?3)",
+            params![key, video_url, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_motion_art_cache(&self) -> Result<(), StorageError> {
+        self.conn.lock().execute("DELETE FROM motion_art_cache", [])?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MotionArtCacheEntry {
+    Hit(String),
+    Miss { checked_at: i64 },
+}
+
+pub fn render_image_bytes(img: &RenderImage) -> usize {
+    (0..img.frame_count())
+        .map(|i| {
+            let sz = img.size(i);
+            let w = sz.width.0.max(0) as usize;
+            let h = sz.height.0.max(0) as usize;
+            w.saturating_mul(h).saturating_mul(4)
+        })
+        .sum()
+}
+
+struct ImageMemoryStore {
+    cache: LruCache<String, (Arc<RenderImage>, usize)>,
+    current_bytes: usize,
+    max_bytes: usize,
+    evicted: Vec<Arc<RenderImage>>,
+}
+
+impl ImageMemoryStore {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            cache: LruCache::unbounded(),
+            current_bytes: 0,
+            max_bytes,
+            evicted: Vec::new(),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<Arc<RenderImage>> {
+        self.cache.get(key).map(|(img, _)| img.clone())
+    }
+
+    fn put(&mut self, key: String, img: Arc<RenderImage>) {
+        let bytes = render_image_bytes(&img);
+        if let Some((old_img, old_bytes)) = self.cache.put(key, (img.clone(), bytes)) {
+            self.current_bytes = self.current_bytes.saturating_sub(old_bytes);
+            if !Arc::ptr_eq(&old_img, &img) {
+                self.evicted.push(old_img);
+            }
+        }
+        self.current_bytes = self.current_bytes.saturating_add(bytes);
+        while self.current_bytes > self.max_bytes && self.cache.len() > 1 {
+            let Some((_, (evicted_img, evicted_bytes))) = self.cache.pop_lru() else {
+                break;
+            };
+            self.current_bytes = self.current_bytes.saturating_sub(evicted_bytes);
+            self.evicted.push(evicted_img);
+        }
+    }
+
+    fn take_evicted(&mut self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.evicted)
+    }
 }
 
 pub struct ImageCache {
-    memory: Mutex<LruCache<String, Arc<RenderImage>>>,
+    memory: Mutex<ImageMemoryStore>,
     inflight: Mutex<std::collections::HashSet<String>>,
     disk_dir: PathBuf,
     client: Client,
@@ -363,7 +465,7 @@ pub struct ImageCache {
 
 pub struct ActiveArtwork {
     pub hi_res: Arc<RenderImage>,
-    pub blurred_frames: Arc<RenderImage>,
+    pub blurred_frames: Option<Arc<RenderImage>>,
     pub source_img: Arc<DynamicImage>,
     pub cover_luminance: f32,
     pub palette: AmbientPalette,
@@ -380,9 +482,7 @@ impl ImageCache {
             .unwrap_or_else(|_| Client::new());
 
         Self {
-            memory: Mutex::new(LruCache::new(
-                NonZeroUsize::new(MAX_MEMORY_IMAGES).unwrap_or(NonZeroUsize::MIN),
-            )),
+            memory: Mutex::new(ImageMemoryStore::new(MAX_MEMORY_IMAGE_BYTES)),
             inflight: Mutex::new(std::collections::HashSet::new()),
             disk_dir,
             client,
@@ -390,7 +490,11 @@ impl ImageCache {
     }
 
     pub fn get_cached(&self, url: &str) -> Option<Arc<RenderImage>> {
-        self.memory.lock().get(url).cloned()
+        self.memory.lock().get(url)
+    }
+
+    pub fn take_evicted(&self) -> Vec<Arc<RenderImage>> {
+        self.memory.lock().take_evicted()
     }
 
     pub fn mark_inflight(&self, url: &str) -> bool {
@@ -469,6 +573,35 @@ impl ImageCache {
         url: &str,
         shader: ShaderSettings,
     ) -> Option<ActiveArtwork> {
+        self.load_active_artwork_inner(url, shader, None).await
+    }
+
+    pub async fn load_active_artwork_cancellable(
+        &self,
+        url: &str,
+        shader: ShaderSettings,
+        active_seq: &Arc<AtomicU64>,
+        expected_seq: u64,
+    ) -> Option<ActiveArtwork> {
+        self.load_active_artwork_inner(url, shader, Some((Arc::clone(active_seq), expected_seq)))
+            .await
+    }
+
+    async fn load_active_artwork_inner(
+        &self,
+        url: &str,
+        shader: ShaderSettings,
+        cancel: Option<(Arc<AtomicU64>, u64)>,
+    ) -> Option<ActiveArtwork> {
+        let is_cancelled = |c: &Option<(Arc<AtomicU64>, u64)>| -> bool {
+            c.as_ref()
+                .is_some_and(|(active, expected)| active.load(Ordering::Relaxed) != *expected)
+        };
+
+        if is_cancelled(&cancel) {
+            return None;
+        }
+
         let is_remote = url.starts_with("http://") || url.starts_with("https://");
         let hi_url = if is_remote {
             crate::services::ytm::upgrade_artwork_url(url, 600)
@@ -478,28 +611,54 @@ impl ImageCache {
         let cache_key = format!("hi:{hi_url}");
         let bytes = match self.fetch_or_read_disk(&cache_key, &hi_url).await {
             Some(b) => b,
-            None => self.fetch_or_read_disk(url, url).await?,
+            None => {
+                if is_cancelled(&cancel) {
+                    return None;
+                }
+                self.fetch_or_read_disk(url, url).await?
+            }
         };
+
+        if is_cancelled(&cancel) {
+            return None;
+        }
+
         let smtc_disk_dir = self.disk_dir.clone();
         let smtc_hash = hash_str(&hi_url);
 
         let decoded = tokio::task::spawn_blocking(move || {
+            if is_cancelled(&cancel) {
+                return None;
+            }
             let dyn_img = image::load_from_memory(&bytes).ok()?;
             let local_cover_path =
                 write_smtc_cover_file(&smtc_disk_dir, smtc_hash, &bytes, &dyn_img);
             let palette = extract_ambient_palette(&dyn_img);
             let cover_luminance = compute_cover_luminance(&dyn_img);
-            let hi_img = if dyn_img.width() > 640 || dyn_img.height() > 640 {
-                dyn_img.thumbnail(640, 640)
+            let hi_img = if dyn_img.width() > 500 || dyn_img.height() > 500 {
+                dyn_img.thumbnail(500, 500)
             } else {
                 dyn_img.clone()
             };
             let hi_res = Arc::new(RenderImage::new(vec![rgba_image_to_frame(hi_img.into_rgba8())]));
-            let blurred_frames = build_shader_frames(&dyn_img, shader);
+            // Retain only the 72x72 source needed for shader rebuilds (~20 KB vs ~1.4 MB).
+            let shader_source = Arc::new(dyn_img.resize_exact(
+                SHADER_FRAME_SIZE,
+                SHADER_FRAME_SIZE,
+                image::imageops::FilterType::Triangle,
+            ));
+            let blurred_frames = if shader.enabled {
+                if is_cancelled(&cancel) {
+                    return None;
+                }
+                Some(build_shader_frames(&shader_source, shader))
+            } else {
+                None
+            };
             Some(ActiveArtwork {
                 hi_res,
                 blurred_frames,
-                source_img: Arc::new(dyn_img),
+                source_img: shader_source,
                 cover_luminance,
                 palette,
                 local_cover_path,
@@ -547,10 +706,19 @@ fn write_smtc_cover_file(
     Some(p)
 }
 
+/// Decodes a pre-blurred backdrop image directly into a GPU `RenderImage` without runtime blur work.
+pub fn decode_prebaked_backdrop(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let dyn_img = image::load_from_memory(bytes).ok()?;
+    Some(Arc::new(RenderImage::new(vec![rgba_image_to_frame(
+        dyn_img.into_rgba8(),
+    )])))
+}
+
+#[allow(dead_code)]
 pub fn build_frosted_backdrop(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     let dyn_img = image::load_from_memory(bytes).ok()?;
-    let small = dyn_img.thumbnail(480, 320).into_rgba8();
-    let blurred = image::imageops::fast_blur(&small, 17.0);
+    let small = dyn_img.thumbnail(240, 160).into_rgba8();
+    let blurred = image::imageops::fast_blur(&small, 8.5);
     Some(Arc::new(RenderImage::new(vec![rgba_image_to_frame(blurred)])))
 }
 
@@ -605,11 +773,14 @@ fn compute_cover_luminance(img: &DynamicImage) -> f32 {
 }
 
 pub fn build_shader_frames(img: &DynamicImage, shader: ShaderSettings) -> Arc<RenderImage> {
-    const SIZE: u32 = 72;
-    const FRAMES: usize = 180;
-    let mut small = img
-        .resize_exact(SIZE, SIZE, image::imageops::FilterType::Triangle)
-        .into_rgba8();
+    const SIZE: u32 = SHADER_FRAME_SIZE;
+    const FRAMES: usize = 108;
+    let mut small = if img.width() == SIZE && img.height() == SIZE {
+        img.to_rgba8()
+    } else {
+        img.resize_exact(SIZE, SIZE, image::imageops::FilterType::Triangle)
+            .into_rgba8()
+    };
     let sat = shader.saturation.clamp(0.5, 2.0);
     for px in small.pixels_mut() {
         boost_saturation_pixel(px, sat);
@@ -1008,5 +1179,83 @@ mod tests {
             .expect("cached home feeds should hit");
         assert_eq!(tracks.len(), 2);
         assert_eq!(playlists, vec![pl]);
+    }
+
+    #[test]
+    fn image_memory_store_enforces_byte_budget_and_records_evictions() {
+        let mut store = ImageMemoryStore::new(1024); // 1 KB cap
+        let mk_img = |w: u32, h: u32| -> Arc<RenderImage> {
+            let rgba = RgbaImage::from_pixel(w, h, Rgba([10, 20, 30, 255]));
+            Arc::new(RenderImage::new(vec![rgba_image_to_frame(rgba)]))
+        };
+        // Each 16x16 RGBA image is 1024 bytes.
+        let img1 = mk_img(16, 16);
+        let img2 = mk_img(16, 16);
+        let img3 = mk_img(16, 16);
+
+        store.put("k1".to_string(), img1.clone());
+        assert_eq!(store.current_bytes, 1024);
+        assert!(store.take_evicted().is_empty());
+
+        store.put("k2".to_string(), img2.clone());
+        assert_eq!(store.current_bytes, 1024);
+        assert!(store.get("k1").is_none());
+        assert!(store.get("k2").is_some());
+        let evicted = store.take_evicted();
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::ptr_eq(&evicted[0], &img1));
+
+        // Replacing same key queues the old image for drop and updates byte total.
+        store.put("k2".to_string(), img3.clone());
+        assert_eq!(store.current_bytes, 1024);
+        let evicted2 = store.take_evicted();
+        assert_eq!(evicted2.len(), 1);
+        assert!(Arc::ptr_eq(&evicted2[0], &img2));
+    }
+
+    #[test]
+    fn decode_prebaked_backdrop_loads_asset() {
+        let img = decode_prebaked_backdrop(include_bytes!("../../assets/backdrop-frosted.png"))
+            .expect("prebaked backdrop should decode");
+        assert_eq!(img.frame_count(), 1);
+        let sz = img.size(0);
+        assert!(sz.width.0 <= 240 && sz.height.0 <= 160);
+    }
+
+    #[test]
+    fn motion_art_cache_roundtrips_hits_misses_and_clear() {
+        let store = LocalStore::open_in_memory().expect("in-memory sqlite");
+        assert!(
+            store
+                .get_motion_art_cache("frank ocean|blonde")
+                .expect("query")
+                .is_none()
+        );
+
+        store
+            .put_motion_art_cache("frank ocean|blonde", Some("https://mvod.itunes.apple.com/a.mp4"))
+            .expect("put hit");
+        assert_eq!(
+            store.get_motion_art_cache("frank ocean|blonde").expect("get"),
+            Some(MotionArtCacheEntry::Hit(
+                "https://mvod.itunes.apple.com/a.mp4".to_string()
+            ))
+        );
+
+        store
+            .put_motion_art_cache("unknown|track", None)
+            .expect("put miss");
+        assert!(matches!(
+            store.get_motion_art_cache("unknown|track").expect("get miss"),
+            Some(MotionArtCacheEntry::Miss { .. })
+        ));
+
+        store.clear_motion_art_cache().expect("clear");
+        assert!(
+            store
+                .get_motion_art_cache("frank ocean|blonde")
+                .expect("after clear")
+                .is_none()
+        );
     }
 }

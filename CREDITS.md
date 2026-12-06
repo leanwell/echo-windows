@@ -40,6 +40,7 @@ Echo is built on top of open-source Rust crates, machine-learning models, lyrics
 ## Lyrics APIs, Design Inspirations & External Tools
 
 - **[Better Lyrics](https://github.com/boidushya/better-lyrics)** (boidushya) & **[Unison](https://unison.betterlyrics.org)** — Inspiration for Echo's synchronized lyrics UX, shader controls, and TTML/word-sync API support. All rendering, shaders, and animation logic in Echo are implemented cleanly from scratch in Rust and GPUI.
+- **[Better Lyrics Shaders](https://github.com/better-lyrics/shaders)** & **[artwork.boidu.dev](https://github.com/boidushya/artwork.boidu.dev)** (boidushya, GPL-3.0) — Inspiration and public API for optional Apple Music animated album artwork lookup.
 - **Featured Theme Inspirations**:
   - `BetterLyrics` (`Default`, `HDR`, `Spotlight`)
   - `Semicolonhope` (`Minimal`)

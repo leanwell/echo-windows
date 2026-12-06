@@ -21,6 +21,7 @@ use crate::actions::register_keybindings;
 use crate::assets::EchoAssets;
 use crate::services::audio::AudioHandle;
 use crate::services::lyrics::LyricsService;
+use crate::services::motion_art::MotionArtService;
 use crate::services::stem_separator::StemSeparatorService;
 use crate::services::storage::{ImageCache, LocalStore, app_cache_dir};
 use crate::services::ytm::YouTubeMusicService;
@@ -28,6 +29,8 @@ use crate::state::{EchoState, Services};
 use crate::ui::root::EchoApp;
 
 fn main() {
+    let _instance_mutex = create_instance_mutex();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("echo=info,warn")),
@@ -62,11 +65,17 @@ fn main() {
     let _ = std::fs::create_dir_all(&cache_dir);
     crate::services::smtc::register_windows_app_identity(&cache_dir);
 
+    std::thread::Builder::new()
+        .name("echo-temp-sweep".to_string())
+        .spawn(crate::services::temp::sweep_on_startup)
+        .ok();
+
     let ytm = Arc::new(
         YouTubeMusicService::new(Some(&cache_dir))
             .expect("initialize YouTube Music InnerTube client"),
     );
     let lyrics = Arc::new(LyricsService::new(store.clone(), ytm.clone()));
+    let motion_art = Arc::new(MotionArtService::new(store.clone()));
     let stem_separator = Arc::new(StemSeparatorService::new());
     let images = Arc::new(ImageCache::new());
 
@@ -79,6 +88,7 @@ fn main() {
         runtime,
         ytm,
         lyrics,
+        motion_art,
         stem_separator,
         store,
         images,
@@ -125,4 +135,40 @@ fn main() {
             }
             cx.activate(true);
         });
+}
+
+#[cfg(windows)]
+struct InstanceMutexGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for InstanceMutexGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn create_instance_mutex() -> Option<InstanceMutexGuard> {
+    let name: Vec<u16> = "EchoMusicPlayerMutex\0".encode_utf16().collect();
+    let handle = unsafe {
+        windows_sys::Win32::System::Threading::CreateMutexW(
+            std::ptr::null(),
+            0,
+            name.as_ptr(),
+        )
+    };
+    if handle.is_null() {
+        None
+    } else {
+        Some(InstanceMutexGuard(handle))
+    }
+}
+
+#[cfg(not(windows))]
+fn create_instance_mutex() -> Option<()> {
+    None
 }

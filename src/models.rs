@@ -217,9 +217,9 @@ pub enum LyricsAlign {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LyricsTheme {
-    #[default]
     Default,
     Hdr,
+    #[default]
     Spotlight,
     Minimal,
     AppleMusic,
@@ -299,7 +299,7 @@ pub struct LyricsSettings {
 impl Default for LyricsSettings {
     fn default() -> Self {
         Self {
-            theme: LyricsTheme::Default,
+            theme: LyricsTheme::Spotlight,
             glow: true,
             align: LyricsAlign::Center,
             font_size: 32.0,
@@ -683,6 +683,8 @@ pub struct ShaderSettings {
     pub scale_boost_pct: f32,
     pub seekbar_match_album_art: bool,
     pub seekbar_custom_color: u32,
+    #[serde(default)]
+    pub animated_cover_art: bool,
 }
 
 impl Default for ShaderSettings {
@@ -706,6 +708,7 @@ impl Default for ShaderSettings {
             scale_boost_pct: 2.0,
             seekbar_match_album_art: true,
             seekbar_custom_color: 0x7B5CFAFF,
+            animated_cover_art: false,
         }
     }
 }
@@ -770,7 +773,7 @@ pub struct EchoPreferencesExport {
 impl Default for EchoPreferencesExport {
     fn default() -> Self {
         Self {
-            ui_scale: 0.78,
+            ui_scale: 1.00,
             lyrics_settings: LyricsSettings::default(),
             shader_settings: ShaderSettings::default(),
             motion_settings: MotionSettings::default(),

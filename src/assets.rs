@@ -103,6 +103,10 @@ const ASSETS: &[(&str, &[u8])] = &[
         "icons/copyright.svg",
         include_bytes!("../assets/icons/copyright.svg"),
     ),
+    (
+        "icons/trash.svg",
+        include_bytes!("../assets/icons/trash.svg"),
+    ),
 ];
 
 impl AssetSource for EchoAssets {

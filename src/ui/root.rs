@@ -152,6 +152,9 @@ impl EchoApp {
     fn set_settings_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.settings_open != open {
             self.settings_open = open;
+            if open && self.settings_tab == SettingsTab::General {
+                self.state.update(cx, |s, cx| s.refresh_temp_storage_stats(cx));
+            }
             cx.notify();
         }
     }
@@ -392,13 +395,6 @@ impl EchoApp {
             });
         }));
 
-        let state_obs = state.clone();
-        let sub_state = cx.observe(&state, |_, _, cx| cx.notify());
-        let sub_window = cx.observe_window_activation(window, move |_, window, cx| {
-            let active = window.is_window_active();
-            state_obs.update(cx, |s, cx| s.set_window_focused(active, cx));
-        });
-
         let native_hwnd = match raw_window_handle::HasWindowHandle::window_handle(window) {
             Ok(handle) => match handle.as_raw() {
                 raw_window_handle::RawWindowHandle::Win32(win32) => win32.hwnd.get(),
@@ -408,6 +404,24 @@ impl EchoApp {
         };
         state.update(cx, |s, _| {
             s.attach_native_window(native_hwnd);
+        });
+
+        let state_obs = state.clone();
+        let sub_state = cx.observe(&state, |_, _, cx| cx.notify());
+        let sub_window = cx.observe_window_activation(window, move |_, window, cx| {
+            let active = window.is_window_active();
+            let minimized = !crate::state::is_hwnd_visible_and_not_minimized(native_hwnd);
+            state_obs.update(cx, |s, cx| {
+                s.set_window_focused(active, cx);
+                s.set_window_minimized(minimized, cx);
+            });
+        });
+        let state_bounds = state.clone();
+        let sub_bounds = cx.observe_window_bounds(window, move |_, _, cx| {
+            let minimized = !crate::state::is_hwnd_visible_and_not_minimized(native_hwnd);
+            state_bounds.update(cx, |s, cx| {
+                s.set_window_minimized(minimized, cx);
+            });
         });
 
         Self {
@@ -447,7 +461,7 @@ impl EchoApp {
             _fullscreen_cursor_task: None,
             last_lyrics_prefill_track_id: None,
             marquee_task: None,
-            _subscriptions: vec![sub_state, sub_window],
+            _subscriptions: vec![sub_state, sub_window, sub_bounds],
         }
     }
 }
@@ -484,6 +498,11 @@ impl Focusable for EchoApp {
 
 impl Render for EchoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let to_drop = self.state.update(cx, |s, _| s.drain_ready_atlas_drops());
+        for img in to_drop {
+            let _ = window.drop_image(img);
+        }
+
         let (
             route,
             prev_dashboard,
@@ -593,7 +612,8 @@ impl Render for EchoApp {
         let any_marquee = self.playback_bar.marquee_needed.get()
             || (self.state.read(cx).expanded_fullscreen
                 && self.expanded_scrolls.fs_marquee_needed.get());
-        let want_marquee = any_marquee && !ambient_timer_active;
+        let window_minimized = self.state.read(cx).window_minimized;
+        let want_marquee = any_marquee && !ambient_timer_active && !window_minimized;
         if want_marquee && self.marquee_task.is_none() {
             let view_weak = cx.entity().downgrade();
             self.marquee_task = Some(cx.spawn(async move |_, cx| {
@@ -607,7 +627,8 @@ impl Render for EchoApp {
                             let needed = this.playback_bar.marquee_needed.get()
                                 || (st.expanded_fullscreen
                                     && this.expanded_scrolls.fs_marquee_needed.get());
-                            let active = needed && !st.ambient_timer_active();
+                            let active =
+                                needed && !st.ambient_timer_active() && !st.window_minimized;
                             if active {
                                 cx.notify();
                             } else {
@@ -3326,6 +3347,7 @@ fn render_settings_modal(
         ai_backend_label,
         crossfade_enabled,
         crossfade_intensity,
+        temp_stats,
         current_track,
         cover_image,
         audio_level,
@@ -3351,6 +3373,7 @@ fn render_settings_modal(
             s.services.stem_separator.active_backend_label(),
             s.crossfade_enabled,
             s.crossfade_intensity,
+            s.temp_storage_stats,
             cur,
             img,
             s.audio_level,
@@ -3368,7 +3391,7 @@ fn render_settings_modal(
     } else {
         sf(33.0, scale)
     };
-    let modal_w = (vp_w - 24.0).clamp(280.0, sf(430.0, scale));
+    let modal_w = (vp_w - 24.0).clamp(280.0, sf(540.0, scale));
     let max_card_h = (vp_h - sf(145.0, scale)).clamp(240.0, sf(650.0, scale));
     let corner_r = s(14.0, scale);
 
@@ -3430,6 +3453,123 @@ fn render_settings_modal(
                     }
                 },
             ))
+            .child(settings_toggle_row(
+                "shader-animated-cover-art",
+                "Animated album art",
+                "Shows Apple Music motion artwork on the large cover when available. Sends the track title and artist to artwork.boidu.dev.",
+                shader.animated_cover_art,
+                scale,
+                {
+                    let st = state_entity.clone();
+                    move |cx| {
+                        st.update(cx, |s, cx| {
+                            s.update_shader_settings(
+                                false,
+                                |c| c.animated_cover_art = !c.animated_cover_art,
+                                cx,
+                            )
+                        });
+                    }
+                },
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .mt(s(4.0, scale))
+                    .p(s(12.0, scale))
+                    .rounded(s(10.0, scale))
+                    .bg(theme::glass_surface())
+                    .border_1()
+                    .border_color(theme::glass_border())
+                    .flex()
+                    .flex_col()
+                    .gap(s(8.0, scale))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(s(8.0, scale))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(s(2.0, scale))
+                                    .child(
+                                        div()
+                                            .text_size(s(13.0, scale))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .child("Temporary Files (%TEMP%)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(s(11.0, scale))
+                                            .text_color(theme::text_muted())
+                                            .child(format!(
+                                                "Total: {} (capped & cleaned on launch)",
+                                                crate::services::temp::format_bytes(
+                                                    temp_stats.total_bytes()
+                                                )
+                                            )),
+                                    ),
+                            )
+                            .child({
+                                let st = state_entity.clone();
+                                let btn = div()
+                                    .id("settings-clear-temp")
+                                    .size(s(28.0, scale))
+                                    .rounded(s(8.0, scale))
+                                    .border_1()
+                                    .border_color(theme::glass_border())
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        st.update(cx, |s, cx| s.clear_temp_files(cx));
+                                    })
+                                    .child(
+                                        svg()
+                                            .path("icons/trash.svg")
+                                            .size(s(14.0, scale))
+                                            .text_color(theme::text_secondary()),
+                                    );
+                                theme::apply_smooth_hover(
+                                    btn,
+                                    "settings-clear-temp-hover",
+                                    theme::glass_surface(),
+                                    theme::glass_surface_hover(),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(s(10.0, scale))
+                            .text_size(s(11.0, scale))
+                            .text_color(theme::text_secondary())
+                            .child(format!(
+                                "Audio: {}",
+                                crate::services::temp::format_bytes(temp_stats.audio_bytes)
+                            ))
+                            .child(format!(
+                                "Stems: {}",
+                                crate::services::temp::format_bytes(temp_stats.stems_bytes)
+                            ))
+                            .child(format!(
+                                "Motion: {}",
+                                crate::services::temp::format_bytes(temp_stats.motion_bytes)
+                            )),
+                    ),
+            )
             .into_any_element(),
         SettingsTab::Look => div()
             .flex()
@@ -4202,6 +4342,11 @@ fn render_settings_modal(
                                                 vh.update(cx, |this, cx| {
                                                     if this.settings_tab != tab {
                                                         this.settings_tab = tab;
+                                                        if tab == SettingsTab::General {
+                                                            this.state.update(cx, |s, cx| {
+                                                                s.refresh_temp_storage_stats(cx);
+                                                            });
+                                                        }
                                                         motion::trigger_from(
                                                             "settings-tab-enter",
                                                             0.0,

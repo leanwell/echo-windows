@@ -54,7 +54,12 @@ Echo brings native GPU-rendered playback, real-time audio-reactive shaders, and 
 
 ## Getting Started (Windows)
 
-### Prerequisites
+### Installing a Release Build
+Download either the Windows installer (`Echo-Setup-<tag>-x64.exe`, supports per-user or all-users installation) or the portable archive (`Echo-Portable-<tag>-x64.zip`) from the GitHub Releases page.
+
+> **Note:** Windows binaries are currently unsigned, so Microsoft Defender SmartScreen may display an *"Unknown publisher"* prompt on first launch. Choose **More info → Run anyway** if you trust the downloaded release (and verify against `SHA256SUMS.txt`).
+
+### Prerequisites (Building from Source)
 - **Windows 10 or Windows 11** (`x86_64`)
 - **Rust toolchain** (`rustup` with `stable-x86_64-pc-windows-msvc` and Edition 2024 support)
 - **Visual Studio Build Tools** with the *Desktop development with C++* workload and **Windows 10/11 SDK** (provides MSVC `link.exe` and `rc.exe` to embed the Windows app icon)
@@ -96,6 +101,7 @@ cargo run
 ### AI Models, Lyrics APIs & Design Credits
 - **[UVR-MDX-NET](https://github.com/TRvlvr/model_repo)** (`UVR-MDX-NET-Inst_HQ_3.onnx`) & **Microsoft.ML.OnnxRuntime.DirectML** - Optional AI instrumental stem separation
 - **[Better Lyrics](https://github.com/boidushya/better-lyrics)** & **[Unison](https://unison.betterlyrics.org)** - Inspiration for the lyrics synchronization UI, shader settings UX, and TTML/word-sync API support. All rendering, shaders, and animation logic in Echo are implemented cleanly from scratch in Rust and GPUI with zero copied code.
+- **[Better Lyrics Shaders](https://github.com/better-lyrics/shaders)** & **[artwork.boidu.dev](https://github.com/boidushya/artwork.boidu.dev)** (boidushya, GPL-3.0) - Inspiration and public API for optional Apple Music animated album artwork lookup.
 - **Featured Theme Inspirations**: `BetterLyrics` (`Default`, `HDR`, `Spotlight`), `Semicolonhope` (`Minimal`), `tposejank` (`Apple Music`), `chengggit` (`Dynamic Background`), and `drago-oo` (`Lucid`).
 - **[LRCLIB](https://lrclib.net)** & **NetEase** - Synchronized and plain lyrics API sources.
 - **[yt-dlp](https://github.com/yt-dlp/yt-dlp)** - Optional external fallback stream extractor.

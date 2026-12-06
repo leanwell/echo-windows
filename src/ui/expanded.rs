@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Bounds, ContentMask, Entity, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ObjectFit, ParentElement, Pixels, RenderImage, Rgba, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage as _, TextRun, Window, canvas, div, font,
-    hsla, img, point, px, relative, rgba, size, svg,
+    Animation, AnimationExt as _, AnyElement, App, Bounds, ContentMask, Corners, Entity,
+    FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Pixels,
+    RenderImage, Rgba, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage as _, TextRun, Window, canvas, div, font, hsla, img, point, px, relative, rgba,
+    size, svg,
 };
 
 use crate::models::{
@@ -35,7 +36,7 @@ pub struct LockedRow {
     pub text: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct LockedLayout {
     pub rows: Vec<LockedRow>,
     pub bg_rows: Vec<LockedRow>,
@@ -334,6 +335,9 @@ pub fn render_expanded(
         seeker_color,
         track_transition_seq,
         track_transition_dir,
+        motion_frames,
+        motion_frame_idx,
+        motion_fade_gen,
     ) = {
         let state = state_entity.read(cx);
         let cur = state.current_track().cloned();
@@ -342,6 +346,14 @@ pub fn render_expanded(
                 .and_then(|t| t.thumbnail_url.as_deref())
                 .and_then(|u| state.get_image(u))
         });
+        let m_frames = if cur
+            .as_ref()
+            .is_some_and(|t| state.motion_cover_track_id.as_deref() == Some(t.id.as_str()))
+        {
+            state.motion_cover_frames.clone()
+        } else {
+            None
+        };
         let saved = cur
             .as_ref()
             .is_some_and(|t| state.saved_track_ids.contains(&t.id));
@@ -361,6 +373,9 @@ pub fn render_expanded(
             theme::seekbar_color(state.shader_settings, state.ambient_palette),
             state.track_transition_seq,
             state.track_transition_dir,
+            m_frames,
+            state.motion_cover_frame_idx,
+            state.motion_cover_fade_gen,
         )
     };
 
@@ -375,6 +390,9 @@ pub fn render_expanded(
     }
     if cover_image.is_some() {
         handles.last_cover_image = cover_image.clone();
+    } else if current.is_none() {
+        handles.last_cover_image = None;
+        handles.outgoing_cover_image = None;
     }
 
     let sleek_transitions = motion::current_settings().sleek_curves;
@@ -510,6 +528,41 @@ pub fn render_expanded(
                         .size_full()
                         .object_fit(ObjectFit::Cover)
                         .rounded(s(16.0, scale)),
+                )
+            })
+            .when_some(motion_frames, |el, m_frames| {
+                let total = m_frames.frame_count().max(1);
+                let idx = motion_frame_idx % total;
+                let corner = Corners::all(s(16.0, scale));
+                el.child(
+                    div()
+                        .id("expanded-motion-art-layer")
+                        .absolute()
+                        .inset_0()
+                        .rounded(s(16.0, scale))
+                        .overflow_hidden()
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    let _ = window.paint_image(
+                                        bounds,
+                                        corner,
+                                        m_frames.clone(),
+                                        idx,
+                                        false,
+                                    );
+                                },
+                            )
+                            .size_full(),
+                        )
+                        .with_animation(
+                            SharedString::from(format!(
+                                "expanded-motion-fade-{motion_fade_gen}"
+                            )),
+                            Animation::new(Duration::from_millis(500)),
+                            |anim_el, delta| anim_el.opacity(delta),
+                        ),
                 )
             })
         })
@@ -2990,10 +3043,11 @@ fn render_lyrics(
                     };
 
                     let activated_at = handles.line_activated_at.get(&idx).copied();
+                    let empty_layout = LockedLayout::default();
                     let locked = handles
                         .lyric_layouts
                         .get(&idx)
-                        .expect("locked layout populated");
+                        .unwrap_or(&empty_layout);
 
                     let is_timed = data.sync_kind != SyncKind::Plain;
                     let line_start = line.start_ms;
@@ -3077,8 +3131,7 @@ fn render_lyrics(
                 })
                 .collect();
 
-            let anim_active = state.is_playing
-                || handles.scroll_tween.is_some()
+            let anim_active = handles.scroll_tween.is_some()
                 || focus_transition_running
                 || any_crossfade_running;
             if anim_active {

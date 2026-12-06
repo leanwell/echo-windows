@@ -44,14 +44,8 @@ struct AudioCache {
 impl AudioCache {
     fn new(dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&dir);
-        if let Ok(read_dir) = fs::read_dir(&dir) {
-            for entry in read_dir.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("part") {
-                    let _ = fs::remove_file(path);
-                }
-            }
-        }
+        // On startup the in-memory LRU is empty, so clear leftover audio chunks from prior runs.
+        crate::services::temp::clear_dir_files(&dir);
         Self {
             dir,
             entries: VecDeque::new(),
@@ -213,7 +207,7 @@ impl AudioHandle {
         let eq_params = Arc::new(EqDspParams::new(EqSettings::default()));
         let eq_worker = eq_params.clone();
         let cache = Arc::new(Mutex::new(AudioCache::new(
-            std::env::temp_dir().join("echo-audio-cache"),
+            crate::services::temp::audio_cache_dir(),
         )));
         let download_sem = Arc::new(Semaphore::new(2));
         thread::Builder::new()
@@ -302,6 +296,15 @@ impl AudioHandle {
 
     pub fn clear_prefetch_inflight(&self, track_id: &str) {
         self.cache.lock().clear_inflight(track_id);
+    }
+
+    pub fn clear_cache(&self) {
+        let dir = {
+            let mut guard = self.cache.lock();
+            guard.entries.clear();
+            guard.dir.clone()
+        };
+        crate::services::temp::clear_dir_files(&dir);
     }
 
     pub fn download_and_cache(
@@ -1258,13 +1261,44 @@ fn run_audio_worker(
             }
         };
 
-        let cmd = match rx.recv_timeout(timeout) {
+        let first_cmd = match rx.recv_timeout(timeout) {
             Ok(cmd) => Some(cmd),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => break,
         };
 
-        if let Some(cmd) = cmd {
+        // Drain queued commands and drop superseded Play* commands when skipping tracks rapidly.
+        let mut batch: Vec<AudioCommand> = Vec::new();
+        if let Some(cmd) = first_cmd {
+            batch.push(cmd);
+            while let Ok(next_cmd) = rx.try_recv() {
+                batch.push(next_cmd);
+            }
+        }
+        let last_superseding_idx = batch.iter().rposition(|c| {
+            matches!(
+                c,
+                AudioCommand::Shutdown
+                    | AudioCommand::Stop
+                    | AudioCommand::PlayUrl { .. }
+                    | AudioCommand::PlayUrlAt { .. }
+                    | AudioCommand::PlayFile { .. }
+                    | AudioCommand::PlayFileAt { .. }
+            )
+        });
+
+        let mut shutdown_now = false;
+        for (idx, cmd) in batch.into_iter().enumerate() {
+            let is_play = matches!(
+                cmd,
+                AudioCommand::PlayUrl { .. }
+                    | AudioCommand::PlayUrlAt { .. }
+                    | AudioCommand::PlayFile { .. }
+                    | AudioCommand::PlayFileAt { .. }
+            );
+            if is_play && last_superseding_idx.is_some_and(|last| idx < last) {
+                continue;
+            }
             match cmd {
                 AudioCommand::Shutdown => {
                     if let Some(p) = player.take() {
@@ -1273,6 +1307,7 @@ fn run_audio_worker(
                     if let Some(fo) = fading_out.take() {
                         fo.player.stop();
                     }
+                    shutdown_now = true;
                     break;
                 }
                 AudioCommand::SetVolume(v) => {
@@ -1508,6 +1543,9 @@ fn run_audio_worker(
                     );
                 }
             }
+        }
+        if shutdown_now {
+            break;
         }
 
         if let (Some(p), Some(fi)) = (&player, &fade_in) {
