@@ -19,9 +19,9 @@ use crate::actions::{
     ToggleMute, TogglePlayPause, VolumeDown, VolumeUp,
 };
 use crate::models::{
-    AmbientPalette, ExpandedTab, KaraokeDspFallback, KaraokeMethod, KaraokeRuntimeStatus,
-    KaraokeSettings, LoadState, LyricsAlign, LyricsTheme, MotionSettings, PlaylistModalRequest,
-    Route, SettingsTab, ShaderSettings, Track,
+    AmbientPalette, EQ_BAND_LABELS, EqPreset, EqSettings, ExpandedTab, KaraokeDspFallback,
+    KaraokeMethod, KaraokeRuntimeStatus, KaraokeSettings, LoadState, LyricsAlign, LyricsTheme,
+    MotionSettings, PlaylistModalRequest, Route, SettingsTab, ShaderSettings, Track,
 };
 use crate::state::{EchoState, TOAST_DURATION_MS};
 use crate::ui::carousel::{
@@ -104,9 +104,10 @@ pub struct EchoApp {
     last_expanded_tab: Option<ExpandedTab>,
     exp_prev_tab: ExpandedTab,
     last_dash_route: Route,
-    update_check_status: Option<String>,
     volume_tip_seq: u64,
     _volume_tip_task: Option<Task<()>>,
+    volume_hide_seq: u64,
+    _volume_hide_task: Option<Task<()>>,
     last_toast: Option<String>,
     closing_toast: Option<String>,
     toast_anim_gen: u64,
@@ -205,8 +206,45 @@ impl EchoApp {
     }
 
     fn toggle_volume_popover(&mut self, cx: &mut Context<Self>) {
+        self.volume_hide_seq = self.volume_hide_seq.wrapping_add(1);
+        self._volume_hide_task = None;
         self.playback_bar.volume_popover_open = !self.playback_bar.volume_popover_open;
         cx.notify();
+    }
+
+    fn handle_volume_hover_change(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.volume_hide_seq = self.volume_hide_seq.wrapping_add(1);
+        let any_active = active
+            || self.playback_bar.volume_btn_hovered.get()
+            || self.playback_bar.volume_slider_hovered.get()
+            || self.playback_bar.volume_dragging.get()
+            || self.playback_bar.volume_btn_focused.get();
+        if any_active {
+            self._volume_hide_task = None;
+            if !self.playback_bar.volume_popover_open {
+                self.playback_bar.volume_popover_open = true;
+                cx.notify();
+            }
+            return;
+        }
+        let seq = self.volume_hide_seq;
+        let view_weak = cx.entity().downgrade();
+        self._volume_hide_task = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(450))
+                .await;
+            let _ = view_weak.update(cx, |this, cx| {
+                let still_inactive = this.volume_hide_seq == seq
+                    && !this.playback_bar.volume_btn_hovered.get()
+                    && !this.playback_bar.volume_slider_hovered.get()
+                    && !this.playback_bar.volume_dragging.get()
+                    && !this.playback_bar.volume_btn_focused.get();
+                if still_inactive && this.playback_bar.volume_popover_open {
+                    this.playback_bar.volume_popover_open = false;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn trigger_volume_tip(&mut self, cx: &mut Context<Self>) {
@@ -370,7 +408,7 @@ impl EchoApp {
             focus_handle,
             dashboard_scrolls: DashboardScrollHandles::new(),
             expanded_scrolls,
-            playback_bar: PlaybackBarState::new(),
+            playback_bar: PlaybackBarState::new(cx.focus_handle().tab_stop(true)),
             card_hover: CardHoverState::default(),
             copied_error: None,
             error_details_open: false,
@@ -385,9 +423,10 @@ impl EchoApp {
             last_expanded_tab: None,
             exp_prev_tab: ExpandedTab::UpNext,
             last_dash_route: Route::Home,
-            update_check_status: None,
             volume_tip_seq: 0,
             _volume_tip_task: None,
+            volume_hide_seq: 0,
+            _volume_hide_task: None,
             last_toast: None,
             closing_toast: None,
             toast_anim_gen: 0,
@@ -479,6 +518,11 @@ impl Render for EchoApp {
             )
         };
 
+        let volume_btn_focused = self.playback_bar.volume_focus_handle.is_focused(window);
+        if self.playback_bar.volume_btn_focused.replace(volume_btn_focused) != volume_btn_focused {
+            self.handle_volume_hover_change(volume_btn_focused, cx);
+        }
+
         motion::tick_frame(motion_cfg);
 
         if (self.search_input.read(cx).ui_scale - scale).abs() > 0.001 {
@@ -535,7 +579,10 @@ impl Render for EchoApp {
             }
         }
 
-        let want_marquee = self.playback_bar.marquee_needed.get() && !ambient_timer_active;
+        let any_marquee = self.playback_bar.marquee_needed.get()
+            || (self.state.read(cx).expanded_fullscreen
+                && self.expanded_scrolls.fs_marquee_needed.get());
+        let want_marquee = any_marquee && !ambient_timer_active;
         if want_marquee && self.marquee_task.is_none() {
             let view_weak = cx.entity().downgrade();
             self.marquee_task = Some(cx.spawn(async move |_, cx| {
@@ -545,8 +592,11 @@ impl Render for EchoApp {
                         .await;
                     let keep_going = view_weak
                         .update(cx, |this, cx| {
-                            let active = this.playback_bar.marquee_needed.get()
-                                && !this.state.read(cx).ambient_timer_active();
+                            let st = this.state.read(cx);
+                            let needed = this.playback_bar.marquee_needed.get()
+                                || (st.expanded_fullscreen
+                                    && this.expanded_scrolls.fs_marquee_needed.get());
+                            let active = needed && !st.ambient_timer_active();
                             if active {
                                 cx.notify();
                             } else {
@@ -717,6 +767,7 @@ impl Render for EchoApp {
         let details_toggle_handle = view_handle.clone();
         let settings_toggle_handle = view_handle.clone();
         let volume_toggle_handle = view_handle.clone();
+        let volume_hover_handle = view_handle.clone();
         let volume_adjust_handle = view_handle.clone();
         let bar_notify_handle = view_handle.clone();
         let has_current_track = self.state.read(cx).current_track().is_some();
@@ -855,7 +906,6 @@ impl Render for EchoApp {
                 &self.state,
                 &view_handle,
                 self.settings_tab,
-                self.update_check_status.clone(),
                 &self.slider_drag,
                 settings_t,
                 palette,
@@ -1265,6 +1315,11 @@ impl Render for EchoApp {
                             move |cx| {
                                 volume_toggle_handle.update(cx, |this, cx| {
                                     this.toggle_volume_popover(cx);
+                                });
+                            },
+                            move |active, cx| {
+                                volume_hover_handle.update(cx, |this, cx| {
+                                    this.handle_volume_hover_change(active, cx);
                                 });
                             },
                             move |cx| {
@@ -2817,21 +2872,183 @@ fn settings_tab_index(tab: SettingsTab) -> usize {
         SettingsTab::Look => 1,
         SettingsTab::Motion => 2,
         SettingsTab::Audio => 3,
-        SettingsTab::Karaoke => 4,
-        SettingsTab::Lyrics => 5,
-        SettingsTab::Display => 6,
-        SettingsTab::About => 7,
+        SettingsTab::Equalizer => 4,
+        SettingsTab::Karaoke => 5,
+        SettingsTab::Lyrics => 6,
+        SettingsTab::Display => 7,
+        SettingsTab::About => 8,
     }
+}
+
+fn render_settings_equalizer_tab(
+    state_entity: &Entity<EchoState>,
+    eq_cfg: EqSettings,
+    slider_drag: &SliderDragState,
+    scale: f32,
+) -> AnyElement {
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .gap(s(12.0, scale))
+        .child(settings_toggle_row(
+            "eq-enable-toggle",
+            "Enable 10-band Equalizer",
+            "Real-time stereo biquad EQ applied across playback.",
+            eq_cfg.enabled,
+            scale,
+            {
+                let st = state_entity.clone();
+                move |cx| {
+                    st.update(cx, |s, cx| {
+                        s.update_eq_settings(|c| c.enabled = !c.enabled, cx);
+                    });
+                }
+            },
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(s(6.0, scale))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(s(12.0, scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child("Presets"),
+                        )
+                        .child(settings_pill(
+                            "eq-reset-flat",
+                            "Reset Flat",
+                            false,
+                            scale,
+                            {
+                                let st = state_entity.clone();
+                                move |cx| {
+                                    st.update(cx, |s, cx| s.apply_eq_preset(EqPreset::Flat, cx));
+                                }
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(s(6.0, scale))
+                        .children(EqPreset::all_presets().into_iter().map(|preset| {
+                            let active = eq_cfg.preset == preset;
+                            let st = state_entity.clone();
+                            settings_pill(
+                                SharedString::from(format!("eq-preset-{:?}", preset)),
+                                preset.display_name(),
+                                active,
+                                scale,
+                                move |cx| {
+                                    st.update(cx, |s, cx| s.apply_eq_preset(preset, cx));
+                                },
+                            )
+                        }))
+                        .when(eq_cfg.preset == EqPreset::Custom, |row| {
+                            row.child(settings_pill(
+                                "eq-preset-custom",
+                                "Custom",
+                                true,
+                                scale,
+                                |_| {},
+                            ))
+                        }),
+                ),
+        )
+        .child(div().w_full().h(px(1.0)).bg(theme::glass_border()));
+
+    for (idx, label) in EQ_BAND_LABELS.iter().enumerate() {
+        let gain_db = eq_cfg.bands_db[idx];
+        let frac = ((gain_db + 12.0) / 24.0).clamp(0.0, 1.0);
+        let value_label = if gain_db > 0.05 {
+            format!("+{gain_db:.1} dB")
+        } else if gain_db < -0.05 {
+            format!("{gain_db:.1} dB")
+        } else {
+            "0.0 dB".to_string()
+        };
+        let st = state_entity.clone();
+        col = col.child(settings_slider_row(
+            match idx {
+                0 => "eq-band-0",
+                1 => "eq-band-1",
+                2 => "eq-band-2",
+                3 => "eq-band-3",
+                4 => "eq-band-4",
+                5 => "eq-band-5",
+                6 => "eq-band-6",
+                7 => "eq-band-7",
+                8 => "eq-band-8",
+                _ => "eq-band-9",
+            },
+            *label,
+            value_label,
+            frac,
+            slider_drag,
+            scale,
+            Rc::new(move |f, cx| {
+                let raw_db = -12.0 + f * 24.0;
+                let snapped_db = (raw_db * 2.0).round() * 0.5;
+                st.update(cx, |s, cx| {
+                    s.update_eq_settings(
+                        |c| {
+                            c.bands_db[idx] = snapped_db;
+                            c.preset = EqPreset::Custom;
+                            c.enabled = true;
+                        },
+                        cx,
+                    );
+                });
+            }),
+        ));
+    }
+
+    col.into_any_element()
 }
 
 fn render_settings_about_tab(
     state_entity: &Entity<EchoState>,
-    view_handle: &Entity<EchoApp>,
-    update_check_status: Option<String>,
     scale: f32,
+    cx: &App,
 ) -> AnyElement {
-    let view_update = view_handle.clone();
-    let state_toast = state_entity.clone();
+    let update_state = state_entity.read(cx).update_check.clone();
+    let is_checking = matches!(update_state, crate::models::UpdateCheckState::Checking);
+    let status_text = match &update_state {
+        crate::models::UpdateCheckState::Idle => {
+            format!("Current version: v{}", env!("CARGO_PKG_VERSION"))
+        }
+        crate::models::UpdateCheckState::Checking => {
+            "Checking GitHub Releases...".to_string()
+        }
+        crate::models::UpdateCheckState::UpToDate { current } => {
+            format!("Up to date (v{current})")
+        }
+        crate::models::UpdateCheckState::Available(info) => {
+            let label = if info.name.trim().is_empty() {
+                info.tag.clone()
+            } else {
+                info.name.clone()
+            };
+            format!("Update available: {label}")
+        }
+        crate::models::UpdateCheckState::Error(err) => format!("Update check failed: {err}"),
+    };
+    let available_info = match &update_state {
+        crate::models::UpdateCheckState::Available(info) => Some(info.clone()),
+        _ => None,
+    };
+    let state_check = state_entity.clone();
     div()
         .flex()
         .flex_col()
@@ -2870,7 +3087,7 @@ fn render_settings_about_tab(
                                         .text_size(s(12.0, scale))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme::text_secondary())
-                                        .child("v0.1.0"),
+                                        .child(concat!("v", env!("CARGO_PKG_VERSION"))),
                                 ),
                         )
                         .child(
@@ -2939,39 +3156,75 @@ fn render_settings_about_tab(
                 .child(
                     div()
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
+                        .flex_col()
                         .gap(s(8.0, scale))
                         .pt(s(2.0, scale))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(s(11.0, scale))
-                                .text_color(theme::text_muted())
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(s(8.0, scale))
                                 .child(
-                                    update_check_status
-                                        .unwrap_or_else(|| "Automatic update checks".to_string()),
-                                ),
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(s(11.0, scale))
+                                        .text_color(if available_info.is_some() {
+                                            theme::accent_seeker()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .child(status_text),
+                                )
+                                .child(settings_pill(
+                                    "about-check-updates",
+                                    if is_checking {
+                                        "Checking..."
+                                    } else {
+                                        "Check for updates"
+                                    },
+                                    is_checking,
+                                    scale,
+                                    move |cx| {
+                                        state_check.update(cx, |s, cx| s.check_for_updates(cx));
+                                    },
+                                )),
                         )
-                        .child(settings_pill(
-                            "about-check-updates",
-                            "Check for updates",
-                            false,
-                            scale,
-                            move |cx| {
-                                view_update.update(cx, |this, cx| {
-                                    this.update_check_status = Some(
-                                        "Update checks coming soon (v0.1.0)".to_string(),
-                                    );
-                                    cx.notify();
-                                });
-                                state_toast.update(cx, |s, cx| {
-                                    s.show_toast("Update checks coming soon (v0.1.0)", cx);
-                                });
-                            },
-                        )),
+                        .when_some(available_info, |col, info| {
+                            let dl_url = info.download_url.clone();
+                            let rel_url = info.release_url.clone();
+                            col.when(!info.notes.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .text_size(s(11.0, scale))
+                                        .text_color(theme::text_secondary())
+                                        .child(info.notes),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(s(8.0, scale))
+                                    .child(settings_pill(
+                                        "about-download-update",
+                                        "Download update",
+                                        true,
+                                        scale,
+                                        move |cx| cx.open_url(&dl_url),
+                                    ))
+                                    .child(settings_pill(
+                                        "about-release-notes",
+                                        "View release",
+                                        false,
+                                        scale,
+                                        move |cx| cx.open_url(&rel_url),
+                                    )),
+                            )
+                        }),
                 ),
         )
         .child(
@@ -3038,7 +3291,6 @@ fn render_settings_modal(
     state_entity: &Entity<EchoState>,
     view_handle: &Entity<EchoApp>,
     active_tab: SettingsTab,
-    update_check_status: Option<String>,
     slider_drag: &SliderDragState,
     open_t: f32,
     palette: AmbientPalette,
@@ -3055,6 +3307,7 @@ fn render_settings_modal(
         shader,
         motion_cfg,
         karaoke_cfg,
+        eq_cfg,
         karaoke_status,
         ai_model_installed,
         ai_model_bytes,
@@ -3079,6 +3332,7 @@ fn render_settings_modal(
             s.shader_settings,
             s.motion_settings,
             s.karaoke_settings,
+            s.eq_settings,
             s.karaoke_status.clone(),
             s.services.stem_separator.is_model_installed(),
             s.services.stem_separator.model_size_bytes(),
@@ -3630,6 +3884,9 @@ fn render_settings_modal(
                 ))
             })
             .into_any_element(),
+        SettingsTab::Equalizer => {
+            render_settings_equalizer_tab(state_entity, eq_cfg, slider_drag, scale)
+        }
         SettingsTab::Karaoke => render_settings_karaoke_tab(
             state_entity,
             karaoke_cfg,
@@ -3695,7 +3952,7 @@ fn render_settings_modal(
             )
             .into_any_element(),
         SettingsTab::About => {
-            render_settings_about_tab(state_entity, view_handle, update_check_status, scale)
+            render_settings_about_tab(state_entity, scale, cx)
         }
     };
 
@@ -3882,8 +4139,8 @@ fn render_settings_modal(
                                         .absolute()
                                         .top_0()
                                         .bottom_0()
-                                        .left(relative(pill_pos / 8.0))
-                                        .w(relative(1.0 / 8.0))
+                                        .left(relative(pill_pos / 9.0))
+                                        .w(relative(1.0 / 9.0))
                                         .rounded(s(8.0, scale))
                                         .bg(theme::active_pill()),
                                 )
@@ -3893,6 +4150,7 @@ fn render_settings_modal(
                                         (SettingsTab::Look, "Look"),
                                         (SettingsTab::Motion, "Motion"),
                                         (SettingsTab::Audio, "Audio"),
+                                        (SettingsTab::Equalizer, "EQ"),
                                         (SettingsTab::Karaoke, "Karaoke"),
                                         (SettingsTab::Lyrics, "Lyrics"),
                                         (SettingsTab::Display, "Display"),

@@ -9,10 +9,11 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::models::{
-    AlbumItem, AmbientPalette, ArtistItem, CustomPlaylist, EchoPreferencesExport, ExpandedTab,
-    KaraokeMethod, KaraokeRuntimeStatus, KaraokeSettings, LoadState, LyricsAlign, LyricsData,
-    LyricsSettings, LyricsSource, LyricsSourceAttemptStatus, LyricsTheme, MotionSettings,
-    PlaylistModalRequest, RepeatMode, Route, SearchResults, ShaderSettings, Track,
+    AlbumItem, AmbientPalette, ArtistDetail, ArtistItem, CustomPlaylist, EchoPreferencesExport,
+    EqPreset, EqSettings, ExpandedTab, KaraokeMethod, KaraokeRuntimeStatus, KaraokeSettings,
+    LoadState, LyricsAlign, LyricsData, LyricsSettings, LyricsSource, LyricsSourceAttemptStatus,
+    LyricsTheme, MotionSettings, PlaylistModalRequest, ReleaseUpdateInfo, RepeatMode, Route,
+    SearchResults, ShaderSettings, Track, UpdateCheckState,
 };
 use crate::services::audio::{AudioCommand, AudioEvent, AudioHandle};
 use crate::services::lyrics::{LyricsFetchOptions, LyricsFetchOutcome, LyricsService};
@@ -44,6 +45,7 @@ impl Drop for Services {
 pub struct QueueState {
     pub tracks: Vec<Track>,
     pub current_index: Option<usize>,
+    pub playlist_end_idx: usize,
     pub history: Vec<Track>,
     pub unshuffled_tracks: Option<Vec<Track>>,
 }
@@ -88,6 +90,7 @@ impl QueueState {
     pub fn play_single(&mut self, track: Track) -> Track {
         self.tracks = vec![track.clone()];
         self.current_index = Some(0);
+        self.playlist_end_idx = 1;
         self.history.clear();
         self.unshuffled_tracks = None;
         track
@@ -99,29 +102,36 @@ impl QueueState {
         if tracks.is_empty() {
             self.tracks.clear();
             self.current_index = None;
+            self.playlist_end_idx = 0;
             return None;
         }
         let idx = start_index.min(tracks.len() - 1);
         self.tracks = tracks;
+        self.playlist_end_idx = self.tracks.len();
         self.current_index = Some(idx);
         self.current_track().cloned()
     }
 
-    pub fn set_shuffled(&mut self, shuffled: bool) {
+    pub fn set_shuffled(&mut self, shuffled: bool, radio_enabled: bool) {
+        let scope_len = if radio_enabled {
+            self.tracks.len()
+        } else {
+            self.playlist_end_idx.min(self.tracks.len())
+        };
         if shuffled {
-            if self.unshuffled_tracks.is_none() && self.tracks.len() > 1 {
+            if self.unshuffled_tracks.is_none() && scope_len > 1 {
                 self.unshuffled_tracks = Some(self.tracks.clone());
             }
             if let Some(cur_idx) = self.current_index
-                && cur_idx < self.tracks.len()
+                && cur_idx < scope_len
             {
                 self.tracks.swap(0, cur_idx);
                 self.current_index = Some(0);
-                if self.tracks.len() > 2 {
-                    fisher_yates_shuffle(&mut self.tracks[1..]);
+                if scope_len > 2 {
+                    fisher_yates_shuffle(&mut self.tracks[1..scope_len]);
                 }
-            } else if self.tracks.len() > 1 {
-                fisher_yates_shuffle(&mut self.tracks);
+            } else if scope_len > 1 {
+                fisher_yates_shuffle(&mut self.tracks[..scope_len]);
             }
         } else if let Some(mut orig) = self.unshuffled_tracks.take() {
             let current_id = self.current_track().map(|t| t.id.clone());
@@ -134,6 +144,7 @@ impl QueueState {
                 }
             }
             self.tracks = orig;
+            self.playlist_end_idx = self.playlist_end_idx.min(self.tracks.len());
             self.current_index = current_id
                 .and_then(|id| self.tracks.iter().position(|t| t.id == id))
                 .or_else(|| (!self.tracks.is_empty()).then_some(0));
@@ -142,6 +153,9 @@ impl QueueState {
 
     pub fn append_up_next(&mut self, extra: Vec<Track>) {
         let mut seen: HashSet<String> = self.tracks.iter().map(|t| t.id.clone()).collect();
+        for hist in &self.history {
+            seen.insert(hist.id.clone());
+        }
         for track in extra {
             if seen.insert(track.id.clone()) {
                 self.tracks.push(track);
@@ -164,6 +178,7 @@ impl QueueState {
         }
         let Some(cur) = self.current_index else {
             self.tracks = filtered;
+            self.playlist_end_idx = self.tracks.len();
             self.current_index = (!self.tracks.is_empty()).then_some(0);
             return;
         };
@@ -172,12 +187,19 @@ impl QueueState {
         while idx < self.tracks.len() {
             if idx > cur && insert_ids.contains(&self.tracks[idx].id) {
                 self.tracks.remove(idx);
+                if idx < self.playlist_end_idx {
+                    self.playlist_end_idx -= 1;
+                }
             } else {
                 idx += 1;
             }
         }
         let insert_at = (cur + 1).min(self.tracks.len());
+        let added = filtered.len();
         self.tracks.splice(insert_at..insert_at, filtered);
+        if insert_at <= self.playlist_end_idx {
+            self.playlist_end_idx = (self.playlist_end_idx + added).min(self.tracks.len());
+        }
     }
 
     pub fn move_track(&mut self, from: usize, to: usize) -> bool {
@@ -186,6 +208,12 @@ impl QueueState {
         }
         let item = self.tracks.remove(from);
         self.tracks.insert(to, item);
+        if from < self.playlist_end_idx && to >= self.playlist_end_idx {
+            self.playlist_end_idx -= 1;
+        } else if from >= self.playlist_end_idx && to < self.playlist_end_idx {
+            self.playlist_end_idx += 1;
+        }
+        self.playlist_end_idx = self.playlist_end_idx.min(self.tracks.len());
         if let Some(cur) = self.current_index {
             self.current_index = Some(if cur == from {
                 to
@@ -205,6 +233,10 @@ impl QueueState {
             return (false, false);
         }
         self.tracks.remove(index);
+        if index < self.playlist_end_idx {
+            self.playlist_end_idx -= 1;
+        }
+        self.playlist_end_idx = self.playlist_end_idx.min(self.tracks.len());
         let was_current = self.current_index == Some(index);
         if self.tracks.is_empty() {
             self.current_index = None;
@@ -231,28 +263,40 @@ impl QueueState {
         }
     }
 
-    pub fn next_with_mode(&mut self, shuffle: bool, repeat: RepeatMode) -> Option<Track> {
+    pub fn next_with_mode(
+        &mut self,
+        shuffle: bool,
+        repeat: RepeatMode,
+        radio_enabled: bool,
+    ) -> Option<Track> {
         let idx = self.current_index?;
         if repeat == RepeatMode::One {
             return self.current_track().cloned();
         }
+        let active_len = if radio_enabled {
+            self.tracks.len()
+        } else {
+            self.playlist_end_idx.min(self.tracks.len())
+        };
+        if active_len == 0 {
+            return None;
+        }
         let prev_track = self.tracks.get(idx).cloned();
-        if idx + 1 < self.tracks.len() {
+        if idx + 1 < active_len {
             if let Some(prev) = prev_track {
                 self.push_history(prev);
             }
             self.current_index = Some(idx + 1);
             self.current_track().cloned()
-        } else if repeat == RepeatMode::All && !self.tracks.is_empty() {
+        } else if repeat == RepeatMode::All {
             if let Some(prev) = prev_track {
                 self.push_history(prev);
             }
-            if shuffle && self.tracks.len() > 1 {
+            if shuffle && active_len > 1 {
                 let last_id = self.tracks[idx].id.clone();
-                fisher_yates_shuffle(&mut self.tracks);
+                fisher_yates_shuffle(&mut self.tracks[..active_len]);
                 if self.tracks[0].id == last_id {
-                    let last_idx = self.tracks.len() - 1;
-                    self.tracks.swap(0, last_idx);
+                    self.tracks.swap(0, active_len - 1);
                 }
             }
             self.current_index = Some(0);
@@ -318,10 +362,13 @@ pub struct EchoState {
     pub ui_scale: f32,
 
     pub home_picks: LoadState<Vec<Track>>,
+    pub home_recently_played: Vec<Track>,
     pub home_playlists: LoadState<Vec<AlbumItem>>,
     pub discover_latest: LoadState<Vec<AlbumItem>>,
     pub discover_artists: LoadState<Vec<ArtistItem>>,
     pub collection_tracks: LoadState<Vec<Track>>,
+    pub artist_detail: LoadState<ArtistDetail>,
+    pub update_check: UpdateCheckState,
 
     pub saved_tracks: Vec<Track>,
     pub saved_albums: Vec<AlbumItem>,
@@ -339,10 +386,12 @@ pub struct EchoState {
     pub muted: bool,
     pub shuffle: bool,
     pub repeat_mode: RepeatMode,
+    pub radio_enabled: bool,
     pub lyrics_settings: LyricsSettings,
     pub shader_settings: ShaderSettings,
     pub motion_settings: MotionSettings,
     pub karaoke_settings: KaraokeSettings,
+    pub eq_settings: EqSettings,
     pub karaoke_status: KaraokeRuntimeStatus,
     pub ytm_instrumental_candidates: Vec<Track>,
     pub ytm_browse_loading: bool,
@@ -367,6 +416,8 @@ pub struct EchoState {
     pub frosted_backdrop: Option<Arc<RenderImage>>,
     pub window_focused: bool,
     pub image_version: u64,
+    pub track_transition_dir: i8,
+    pub track_transition_seq: u64,
 
     last_progress_instant: Option<Instant>,
     active_playback_seq: u64,
@@ -376,6 +427,8 @@ pub struct EchoState {
     active_karaoke_override_track: Option<String>,
     karaoke_cancel: Option<Arc<AtomicBool>>,
     live_search_seq: u64,
+    radio_fetching: bool,
+    radio_fetch_seq: u64,
     toast_seq: u64,
     shader_rebuild_seq: u64,
     ambient_task: Option<Task<()>>,
@@ -429,6 +482,13 @@ impl EchoState {
             .ok()
             .flatten()
             .is_some_and(|v| v == "1");
+        let radio_enabled = services
+            .store
+            .get_setting("radio_enabled")
+            .ok()
+            .flatten()
+            .map(|v| v != "0")
+            .unwrap_or(true);
         let repeat_mode = services
             .store
             .get_setting("repeat_mode")
@@ -476,6 +536,15 @@ impl EchoState {
             .and_then(|v| serde_json::from_str::<KaraokeSettings>(&v).ok())
             .unwrap_or_default()
             .clamped();
+        let eq_settings = services
+            .store
+            .get_setting("eq_settings")
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str::<EqSettings>(&v).ok())
+            .unwrap_or_default()
+            .clamped();
+        services.audio.set_eq(eq_settings);
         let crossfade_enabled = services
             .store
             .get_setting("crossfade_enabled")
@@ -543,10 +612,13 @@ impl EchoState {
             live_search_results: LoadState::Idle,
             ui_scale,
             home_picks: LoadState::Idle,
+            home_recently_played: Vec::new(),
             home_playlists: LoadState::Idle,
             discover_latest: LoadState::Idle,
             discover_artists: LoadState::Idle,
             collection_tracks: LoadState::Idle,
+            artist_detail: LoadState::Idle,
+            update_check: UpdateCheckState::Idle,
             saved_tracks,
             saved_albums,
             saved_track_ids,
@@ -562,10 +634,12 @@ impl EchoState {
             muted,
             shuffle,
             repeat_mode,
+            radio_enabled,
             lyrics_settings,
             shader_settings,
             motion_settings,
             karaoke_settings,
+            eq_settings,
             karaoke_status: initial_karaoke_status,
             ytm_instrumental_candidates: Vec::new(),
             ytm_browse_loading: false,
@@ -589,6 +663,8 @@ impl EchoState {
             frosted_backdrop: None,
             window_focused: true,
             image_version: 0,
+            track_transition_dir: 0,
+            track_transition_seq: 0,
             last_progress_instant: None,
             active_playback_seq: 0,
             lyrics_seq: 0,
@@ -597,6 +673,8 @@ impl EchoState {
             active_karaoke_override_track: None,
             karaoke_cancel: None,
             live_search_seq: 0,
+            radio_fetching: false,
+            radio_fetch_seq: 0,
             toast_seq: 0,
             shader_rebuild_seq: 0,
             ambient_task: None,
@@ -719,8 +797,9 @@ impl EchoState {
                 if self.current_track_id() == Some(track_id.as_str()) {
                     let shuffle = self.shuffle;
                     let repeat = self.repeat_mode;
-                    if let Some(next_track) = self.queue.next_with_mode(shuffle, repeat) {
-                        self.begin_track_playback_inner(next_track, false, true, cx);
+                    let radio = self.radio_enabled;
+                    if let Some(next_track) = self.queue.next_with_mode(shuffle, repeat, radio) {
+                        self.begin_track_playback_inner(next_track, false, true, 1, cx);
                     }
                 }
             }
@@ -731,8 +810,9 @@ impl EchoState {
                     self.last_progress_instant = None;
                     let shuffle = self.shuffle;
                     let repeat = self.repeat_mode;
-                    if let Some(next_track) = self.queue.next_with_mode(shuffle, repeat) {
-                        self.begin_track_playback(next_track, false, cx);
+                    let radio = self.radio_enabled;
+                    if let Some(next_track) = self.queue.next_with_mode(shuffle, repeat, radio) {
+                        self.begin_track_playback_inner(next_track, false, false, 1, cx);
                     } else {
                         if let Some(smtc) = &mut self.services.smtc {
                             smtc.set_stopped();
@@ -977,12 +1057,169 @@ impl EchoState {
         }));
     }
 
+    pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update_check, UpdateCheckState::Checking) {
+            return;
+        }
+        self.update_check = UpdateCheckState::Checking;
+        cx.notify();
+
+        let rt = self.services.runtime.clone();
+        let current_ver = env!("CARGO_PKG_VERSION").to_string();
+        self.spawn_tokio(
+            rt,
+            async move {
+                #[derive(serde::Deserialize)]
+                struct GhAsset {
+                    name: String,
+                    browser_download_url: String,
+                }
+                #[derive(serde::Deserialize)]
+                struct GhRelease {
+                    tag_name: String,
+                    #[serde(default)]
+                    name: String,
+                    #[serde(default)]
+                    body: String,
+                    html_url: String,
+                    #[serde(default)]
+                    assets: Vec<GhAsset>,
+                }
+
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(10))
+                    .user_agent(format!("Echo/{current_ver} (Windows)"))
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let resp = client
+                    .get("https://api.github.com/repos/leanwell/echo-windows/releases/latest")
+                    .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                    .send()
+                    .await
+                    .map_err(|e| format!("Network error: {e}"))?;
+
+                if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    return Ok::<Option<ReleaseUpdateInfo>, String>(None);
+                }
+                if !resp.status().is_success() {
+                    return Err(format!("GitHub API returned {}", resp.status()));
+                }
+                let rel: GhRelease = resp
+                    .json()
+                    .await
+                    .map_err(|e| format!("Invalid release response: {e}"))?;
+                let version = rel.tag_name.trim_start_matches(['v', 'V']).to_string();
+                if !crate::models::is_newer_semver(&rel.tag_name, &current_ver) {
+                    return Ok(None);
+                }
+                let download_url = rel
+                    .assets
+                    .iter()
+                    .find(|a| {
+                        let low = a.name.to_ascii_lowercase();
+                        low.ends_with(".exe") || low.ends_with(".msi") || low.ends_with(".zip")
+                    })
+                    .map(|a| a.browser_download_url.clone())
+                    .unwrap_or_else(|| rel.html_url.clone());
+                let notes = rel
+                    .body
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                Ok(Some(ReleaseUpdateInfo {
+                    version,
+                    tag: rel.tag_name,
+                    name: rel.name,
+                    notes,
+                    release_url: rel.html_url,
+                    download_url,
+                }))
+            },
+            cx,
+            |state, res, cx| {
+                let current = env!("CARGO_PKG_VERSION").to_string();
+                match res {
+                    Ok(Some(info)) => {
+                        let msg = format!("Update available: v{}", info.version);
+                        state.update_check = UpdateCheckState::Available(info);
+                        state.show_toast(msg, cx);
+                    }
+                    Ok(None) => {
+                        state.update_check = UpdateCheckState::UpToDate {
+                            current: current.clone(),
+                        };
+                        state.show_toast(format!("Echo is up to date (v{current})"), cx);
+                    }
+                    Err(err) => {
+                        state.update_check = UpdateCheckState::Error(err.clone());
+                        state.show_toast(format!("Update check failed: {err}"), cx);
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
     pub fn dismiss_error(&mut self, cx: &mut Context<Self>) {
         self.error_banner = None;
         cx.notify();
     }
 
     pub fn load_home(&mut self, cx: &mut Context<Self>) {
+        self.load_home_inner(false, cx);
+    }
+
+    pub fn reload_home(&mut self, cx: &mut Context<Self>) {
+        self.load_home_inner(true, cx);
+    }
+
+    fn load_home_inner(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
+        const HOME_CACHE_TTL_SECS: i64 = 15 * 60;
+
+        let dismissed = self
+            .services
+            .store
+            .list_dismissed_home_tracks()
+            .unwrap_or_default();
+        let recent: Vec<Track> = self
+            .services
+            .store
+            .recently_played_tracks(12)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| !dismissed.contains(&t.id))
+            .collect();
+        self.home_recently_played = recent;
+
+        if !force_refresh
+            && let Some((ytm_tracks, playlists)) =
+                self.services.store.get_cached_home_feeds(HOME_CACHE_TTL_SECS)
+        {
+            let history = self
+                .services
+                .store
+                .top_played_tracks(5)
+                .unwrap_or_default();
+            let mut blended: Vec<Track> = history
+                .into_iter()
+                .filter(|t| !dismissed.contains(&t.id))
+                .collect();
+            let mut seen: HashSet<String> = blended.iter().map(|t| t.id.clone()).collect();
+            for t in ytm_tracks {
+                if !dismissed.contains(&t.id) && seen.insert(t.id.clone()) {
+                    blended.push(t);
+                }
+            }
+            self.home_picks = LoadState::Loaded(blended);
+            self.home_playlists = LoadState::Loaded(playlists);
+            self.prefetch_home_images(cx);
+            cx.notify();
+            return;
+        }
+
         self.home_picks = LoadState::Loading;
         self.home_playlists = LoadState::Loading;
         cx.notify();
@@ -995,41 +1232,51 @@ impl EchoState {
             rt,
             async move {
                 let history = store.top_played_tracks(5).unwrap_or_default();
+                let recent = store.recently_played_tracks(12).unwrap_or_default();
                 let dismissed = store.list_dismissed_home_tracks().unwrap_or_default();
                 let feeds = ytm.fetch_home_feeds().await;
-                (history, dismissed, feeds)
+                if let Ok((ref ytm_tracks, ref playlists)) = feeds {
+                    let _ = store.put_cached_home_feeds(ytm_tracks, playlists);
+                }
+                (history, recent, dismissed, feeds)
             },
             cx,
-            |state, (history, dismissed, res), cx| match res {
-                Ok((ytm_tracks, playlists)) => {
-                    let mut blended: Vec<Track> = history
-                        .into_iter()
-                        .filter(|t| !dismissed.contains(&t.id))
-                        .collect();
-                    let mut seen: HashSet<String> =
-                        blended.iter().map(|t| t.id.clone()).collect();
-                    for t in ytm_tracks {
-                        if !dismissed.contains(&t.id) && seen.insert(t.id.clone()) {
-                            blended.push(t);
+            |state, (history, recent, dismissed, res), cx| {
+                state.home_recently_played = recent
+                    .into_iter()
+                    .filter(|t| !dismissed.contains(&t.id))
+                    .collect();
+                match res {
+                    Ok((ytm_tracks, playlists)) => {
+                        let mut blended: Vec<Track> = history
+                            .into_iter()
+                            .filter(|t| !dismissed.contains(&t.id))
+                            .collect();
+                        let mut seen: HashSet<String> =
+                            blended.iter().map(|t| t.id.clone()).collect();
+                        for t in ytm_tracks {
+                            if !dismissed.contains(&t.id) && seen.insert(t.id.clone()) {
+                                blended.push(t);
+                            }
                         }
+                        state.home_picks = LoadState::Loaded(blended);
+                        state.home_playlists = LoadState::Loaded(playlists);
+                        state.prefetch_home_images(cx);
+                        cx.notify();
                     }
-                    state.home_picks = LoadState::Loaded(blended);
-                    state.home_playlists = LoadState::Loaded(playlists);
-                    state.prefetch_home_images(cx);
-                    cx.notify();
-                }
-                Err(err) => {
-                    let filtered: Vec<Track> = history
-                        .into_iter()
-                        .filter(|t| !dismissed.contains(&t.id))
-                        .collect();
-                    if !filtered.is_empty() {
-                        state.home_picks = LoadState::Loaded(filtered);
-                    } else {
-                        state.home_picks = LoadState::Error(err.to_string());
+                    Err(err) => {
+                        let filtered: Vec<Track> = history
+                            .into_iter()
+                            .filter(|t| !dismissed.contains(&t.id))
+                            .collect();
+                        if !filtered.is_empty() {
+                            state.home_picks = LoadState::Loaded(filtered);
+                        } else {
+                            state.home_picks = LoadState::Error(err.to_string());
+                        }
+                        state.home_playlists = LoadState::Error(err.to_string());
+                        cx.notify();
                     }
-                    state.home_playlists = LoadState::Error(err.to_string());
-                    cx.notify();
                 }
             },
         );
@@ -1039,6 +1286,7 @@ impl EchoState {
         if let LoadState::Loaded(tracks) = &mut self.home_picks {
             tracks.retain(|t| t.id != track_id);
         }
+        self.home_recently_played.retain(|t| t.id != track_id);
         let _ = self.services.store.remove_play_history(track_id);
         let _ = self.services.store.dismiss_home_track(track_id);
         self.show_toast("Removed from list", cx);
@@ -1170,15 +1418,11 @@ impl EchoState {
     pub fn open_artist(&mut self, artist: ArtistItem, cx: &mut Context<Self>) {
         self.expanded_fullscreen = false;
         self.expanded_return_route = None;
-        let album = AlbumItem {
-            id: artist.id.clone(),
-            title: artist.name.clone(),
-            subtitle: "Top Tracks".to_string(),
-            thumbnail_url: artist.thumbnail_url.clone(),
-            is_playlist: false,
-        };
-        self.route = Route::CollectionDetail(album);
-        self.collection_tracks = LoadState::Loading;
+        if let Some(url) = &artist.thumbnail_url {
+            self.ensure_image(url, 320, cx);
+        }
+        self.route = Route::ArtistDetail(artist.clone());
+        self.artist_detail = LoadState::Loading;
         self.sync_ambient_timer(cx);
         cx.notify();
 
@@ -1187,14 +1431,14 @@ impl EchoState {
         let artist_id = artist.id;
         self.spawn_tokio(
             rt,
-            async move { ytm.fetch_artist_tracks(&artist_id).await },
+            async move { ytm.fetch_artist_detail(&artist_id).await },
             cx,
             |state, res, cx| {
-                state.collection_tracks = match res {
-                    Ok(tracks) => LoadState::Loaded(tracks),
+                state.artist_detail = match res {
+                    Ok(detail) => LoadState::Loaded(detail),
                     Err(err) => LoadState::Error(err.to_string()),
                 };
-                state.prefetch_collection_images(cx);
+                state.prefetch_artist_images(cx);
                 cx.notify();
             },
         );
@@ -1416,11 +1660,13 @@ impl EchoState {
                     let seed_id = (!is_playlist).then(|| tracks.last().map(|t| t.id.clone())).flatten();
                     if let Some(first) = state.queue.play_list(tracks, 0) {
                         if state.shuffle {
-                            state.queue.set_shuffled(true);
+                            state.queue.set_shuffled(true, state.radio_enabled);
                         }
                         let active = state.queue.current_track().cloned().unwrap_or(first);
                         state.begin_track_playback(active, false, cx);
-                        if let Some(seed) = seed_id {
+                        if let Some(seed) = seed_id
+                            && state.radio_enabled
+                        {
                             state.fetch_and_append_up_next(seed, state.active_playback_seq, cx);
                         }
                     } else {
@@ -1450,7 +1696,7 @@ impl EchoState {
         let fetch_up_next = tracks.len() <= 1;
         if let Some(active) = self.queue.play_list(tracks, index) {
             if self.shuffle {
-                self.queue.set_shuffled(true);
+                self.queue.set_shuffled(true, self.radio_enabled);
             }
             let current = self.queue.current_track().cloned().unwrap_or(active);
             self.begin_track_playback(current, fetch_up_next, cx);
@@ -1465,8 +1711,21 @@ impl EchoState {
     ) {
         if let Some(active) = self.queue.play_list(tracks, index) {
             if self.shuffle {
-                self.queue.set_shuffled(true);
+                self.queue.set_shuffled(true, self.radio_enabled);
             }
+            let current = self.queue.current_track().cloned().unwrap_or(active);
+            self.begin_track_playback(current, false, cx);
+        }
+    }
+
+    pub fn play_tracks_shuffled(&mut self, tracks: Vec<Track>, cx: &mut Context<Self>) {
+        if tracks.is_empty() {
+            return;
+        }
+        self.shuffle = true;
+        let _ = self.services.store.set_setting("shuffle", "1");
+        if let Some(active) = self.queue.play_list(tracks, 0) {
+            self.queue.set_shuffled(true, self.radio_enabled);
             let current = self.queue.current_track().cloned().unwrap_or(active);
             self.begin_track_playback(current, false, cx);
         }
@@ -1499,7 +1758,7 @@ impl EchoState {
                 if self.queue.current_track().is_none() {
                     if let Some(first) = self.queue.play_list(pl.tracks, 0) {
                         if self.shuffle {
-                            self.queue.set_shuffled(true);
+                            self.queue.set_shuffled(true, self.radio_enabled);
                         }
                         let active = self.queue.current_track().cloned().unwrap_or(first);
                         self.begin_track_playback(active, false, cx);
@@ -1619,20 +1878,41 @@ impl EchoState {
             RepeatMode::One => RepeatMode::All,
             other => other,
         };
-        if let Some(next) = self.queue.next_with_mode(self.shuffle, effective_repeat) {
-            self.begin_track_playback(next, false, cx);
+        if let Some(next) =
+            self.queue
+                .next_with_mode(self.shuffle, effective_repeat, self.radio_enabled)
+        {
+            self.begin_track_playback_inner(next, false, false, 1, cx);
         }
     }
 
     pub fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
         self.shuffle = !self.shuffle;
-        self.queue.set_shuffled(self.shuffle);
+        self.queue.set_shuffled(self.shuffle, self.radio_enabled);
         self.prefetch_queue_images(cx);
         self.prefetch_queue_audio();
         let _ = self
             .services
             .store
             .set_setting("shuffle", if self.shuffle { "1" } else { "0" });
+        cx.notify();
+    }
+
+    pub fn toggle_radio(&mut self, cx: &mut Context<Self>) {
+        self.radio_enabled = !self.radio_enabled;
+        let _ = self
+            .services
+            .store
+            .set_setting("radio_enabled", if self.radio_enabled { "1" } else { "0" });
+        let label = if self.radio_enabled {
+            "Autoplay Radio: On"
+        } else {
+            "Autoplay Radio: Off"
+        };
+        self.show_toast(label, cx);
+        if self.radio_enabled {
+            self.ensure_infinite_radio(cx);
+        }
         cx.notify();
     }
 
@@ -2494,6 +2774,7 @@ impl EchoState {
         self.lyrics_settings = LyricsSettings::default();
         self.motion_settings = MotionSettings::default();
         self.karaoke_settings = KaraokeSettings::default();
+        self.eq_settings = EqSettings::default();
         self.crossfade_enabled = false;
         self.crossfade_intensity = 0.50;
         let _ = self.services.store.set_setting("crossfade_enabled", "0");
@@ -2503,7 +2784,11 @@ impl EchoState {
             intensity: 0.50,
         });
         self.services.audio.set_karaoke(self.karaoke_settings);
+        self.services.audio.set_eq(self.eq_settings);
         self.sync_karaoke_pipeline(cx);
+        if let Ok(json) = serde_json::to_string(&self.eq_settings) {
+            let _ = self.services.store.set_setting("eq_settings", &json);
+        }
         if let Ok(json) = serde_json::to_string(&self.shader_settings) {
             let _ = self.services.store.set_setting("shader_settings", &json);
         }
@@ -2516,11 +2801,41 @@ impl EchoState {
         if let Ok(json) = serde_json::to_string(&self.karaoke_settings) {
             let _ = self.services.store.set_setting("karaoke_settings", &json);
         }
+        self.services.audio.set_eq(self.eq_settings);
+        if let Ok(json) = serde_json::to_string(&self.eq_settings) {
+            let _ = self.services.store.set_setting("eq_settings", &json);
+        }
         self.shader_transition_gen = self.shader_transition_gen.wrapping_add(1);
         self.schedule_shader_rebuild(cx);
         self.sync_ambient_timer(cx);
         self.sync_lyrics_timer(cx);
         self.show_toast("Reset motion, shader, lyrics, and audio settings", cx);
+    }
+
+    pub fn update_eq_settings(
+        &mut self,
+        f: impl FnOnce(&mut EqSettings),
+        cx: &mut Context<Self>,
+    ) {
+        f(&mut self.eq_settings);
+        self.eq_settings = self.eq_settings.clamped();
+        self.services.audio.set_eq(self.eq_settings);
+        if let Ok(json) = serde_json::to_string(&self.eq_settings) {
+            let _ = self.services.store.set_setting("eq_settings", &json);
+        }
+        cx.notify();
+    }
+
+    pub fn apply_eq_preset(&mut self, preset: EqPreset, cx: &mut Context<Self>) {
+        self.update_eq_settings(
+            |eq| {
+                eq.preset = preset;
+                if preset != EqPreset::Custom {
+                    eq.bands_db = preset.gains_db();
+                }
+            },
+            cx,
+        );
     }
 
     pub fn export_preferences_json(&self) -> String {
@@ -2530,6 +2845,7 @@ impl EchoState {
             shader_settings: self.shader_settings,
             motion_settings: self.motion_settings,
             karaoke_settings: self.karaoke_settings,
+            eq_settings: self.eq_settings,
             crossfade_enabled: self.crossfade_enabled,
             crossfade_intensity: self.crossfade_intensity,
         };
@@ -2549,6 +2865,7 @@ impl EchoState {
         self.motion_settings = parsed.motion_settings;
         self.motion_settings.fluidness = self.motion_settings.fluidness.clamp(0.0, 1.5);
         self.karaoke_settings = parsed.karaoke_settings.clamped();
+        self.eq_settings = parsed.eq_settings.clamped();
         self.crossfade_enabled = parsed.crossfade_enabled;
         self.crossfade_intensity = parsed.crossfade_intensity.clamp(0.10, 1.00);
         let _ = self.services.store.set_setting("ui_scale", &format!("{scale:.2}"));
@@ -2577,6 +2894,10 @@ impl EchoState {
         }
         if let Ok(json) = serde_json::to_string(&self.karaoke_settings) {
             let _ = self.services.store.set_setting("karaoke_settings", &json);
+        }
+        self.services.audio.set_eq(self.eq_settings);
+        if let Ok(json) = serde_json::to_string(&self.eq_settings) {
+            let _ = self.services.store.set_setting("eq_settings", &json);
         }
         self.shader_transition_gen = self.shader_transition_gen.wrapping_add(1);
         self.schedule_shader_rebuild(cx);
@@ -2617,7 +2938,7 @@ impl EchoState {
             return;
         }
         if let Some(prev) = self.queue.prev() {
-            self.begin_track_playback(prev, false, cx);
+            self.begin_track_playback_inner(prev, false, false, -1, cx);
         }
     }
 
@@ -2744,6 +3065,9 @@ impl EchoState {
         if let Some(url) = &clean_cover {
             self.ensure_image(url, 320, cx);
         }
+        for url in playlist.collage_urls() {
+            self.ensure_image(&url, 320, cx);
+        }
         self.custom_playlists.insert(0, playlist.clone());
         let _ = self.services.store.save_custom_playlist(&playlist);
         self.show_toast(format!("Created playlist \"{clean_name}\""), cx);
@@ -2785,6 +3109,9 @@ impl EchoState {
         };
         if let Some(url) = &clean_cover {
             self.ensure_image(url, 320, cx);
+        }
+        for url in updated.collage_urls() {
+            self.ensure_image(&url, 320, cx);
         }
         let _ = self.services.store.save_custom_playlist(&updated);
         if let Route::CollectionDetail(ref mut alb) = self.route
@@ -2841,6 +3168,9 @@ impl EchoState {
             pl.updated_at = now;
             pl.clone()
         };
+        for url in updated.collage_urls() {
+            self.ensure_image(&url, 320, cx);
+        }
         let _ = self.services.store.save_custom_playlist(&updated);
         if let Route::CollectionDetail(ref mut alb) = self.route
             && alb.id == playlist_id
@@ -2991,7 +3321,7 @@ impl EchoState {
     }
 
     fn begin_track_playback(&mut self, track: Track, fetch_up_next: bool, cx: &mut Context<Self>) {
-        self.begin_track_playback_inner(track, fetch_up_next, false, cx);
+        self.begin_track_playback_inner(track, fetch_up_next, false, 0, cx);
     }
 
     fn begin_track_playback_inner(
@@ -2999,8 +3329,11 @@ impl EchoState {
         track: Track,
         fetch_up_next: bool,
         crossfade_in: bool,
+        transition_dir: i8,
         cx: &mut Context<Self>,
     ) {
+        self.track_transition_dir = transition_dir;
+        self.track_transition_seq = self.track_transition_seq.wrapping_add(1);
         self.active_playback_seq = self.active_playback_seq.wrapping_add(1);
         let seq = self.active_playback_seq;
         self.active_karaoke_override_track = None;
@@ -3028,6 +3361,9 @@ impl EchoState {
         self.active_cover_luminance = 0.0;
 
         let _ = self.services.store.record_play(&track);
+        self.home_recently_played.retain(|t| t.id != track.id);
+        self.home_recently_played.insert(0, track.clone());
+        self.home_recently_played.truncate(12);
         if let Some(smtc) = &mut self.services.smtc {
             smtc.update_metadata(&track);
             smtc.update_playback(crossfade_in, Some(0));
@@ -3164,8 +3500,10 @@ impl EchoState {
             self.ambient_palette = AmbientPalette::default();
         }
 
-        if fetch_up_next {
+        if fetch_up_next && self.radio_enabled {
             self.fetch_and_append_up_next(vid_for_next, seq, cx);
+        } else {
+            self.ensure_infinite_radio(cx);
         }
         self.prefetch_queue_audio();
         if self.karaoke_settings.enabled {
@@ -3216,7 +3554,10 @@ impl EchoState {
         }
     }
 
-    fn fetch_and_append_up_next(&self, seed_video_id: String, seq: u64, cx: &mut Context<Self>) {
+    fn fetch_and_append_up_next(&mut self, seed_video_id: String, seq: u64, cx: &mut Context<Self>) {
+        self.radio_fetching = true;
+        self.radio_fetch_seq = self.radio_fetch_seq.wrapping_add(1);
+        let rseq = self.radio_fetch_seq;
         let ytm = self.services.ytm.clone();
         let rt = self.services.runtime.clone();
         self.spawn_tokio(
@@ -3224,6 +3565,9 @@ impl EchoState {
             async move { ytm.fetch_up_next(&seed_video_id).await },
             cx,
             move |state, res, cx| {
+                if state.radio_fetch_seq == rseq {
+                    state.radio_fetching = false;
+                }
                 if state.active_playback_seq == seq
                     && let Ok(related) = res
                 {
@@ -3231,6 +3575,53 @@ impl EchoState {
                     state.prefetch_queue_images(cx);
                     state.prefetch_queue_audio();
                     cx.notify();
+                }
+            },
+        );
+    }
+
+    fn ensure_infinite_radio(&mut self, cx: &mut Context<Self>) {
+        if !self.radio_enabled || self.radio_fetching {
+            return;
+        }
+        let Some(cur_idx) = self.queue.current_index else {
+            return;
+        };
+        let remaining = self.queue.tracks.len().saturating_sub(cur_idx + 1);
+        if remaining > 2 {
+            return;
+        }
+        let Some(seed_id) = self
+            .queue
+            .tracks
+            .last()
+            .or_else(|| self.current_track())
+            .map(|t| t.id.clone())
+        else {
+            return;
+        };
+        self.radio_fetching = true;
+        self.radio_fetch_seq = self.radio_fetch_seq.wrapping_add(1);
+        let rseq = self.radio_fetch_seq;
+        let ytm = self.services.ytm.clone();
+        let rt = self.services.runtime.clone();
+        self.spawn_tokio(
+            rt,
+            async move { ytm.fetch_up_next(&seed_id).await },
+            cx,
+            move |state, res, cx| {
+                if state.radio_fetch_seq != rseq {
+                    return;
+                }
+                state.radio_fetching = false;
+                if let Ok(related) = res {
+                    let before = state.queue.tracks.len();
+                    state.queue.append_up_next(related);
+                    if state.queue.tracks.len() > before {
+                        state.prefetch_queue_images(cx);
+                        state.prefetch_queue_audio();
+                        cx.notify();
+                    }
                 }
             },
         );
@@ -3491,6 +3882,7 @@ impl EchoState {
                 }
             }
             Route::CollectionDetail(_) => self.prefetch_collection_images(cx),
+            Route::ArtistDetail(_) => self.prefetch_artist_images(cx),
             Route::Expanded(_) => self.prefetch_queue_images(cx),
         }
     }
@@ -3499,6 +3891,14 @@ impl EchoState {
         for pl in &self.custom_playlists {
             if let Some(url) = pl.to_album_item().thumbnail_url {
                 self.ensure_image(&url, 320, cx);
+            }
+            for url in pl.collage_urls() {
+                self.ensure_image(&url, 320, cx);
+            }
+        }
+        for t in &self.home_recently_played {
+            if let Some(url) = &t.thumbnail_url {
+                self.ensure_image(url, 320, cx);
             }
         }
         if let LoadState::Loaded(tracks) = &self.home_picks {
@@ -3537,6 +3937,9 @@ impl EchoState {
     fn prefetch_saved_images(&self, cx: &mut Context<Self>) {
         for pl in &self.custom_playlists {
             if let Some(url) = pl.to_album_item().thumbnail_url {
+                self.ensure_image(&url, 320, cx);
+            }
+            for url in pl.collage_urls() {
                 self.ensure_image(&url, 320, cx);
             }
         }
@@ -3612,6 +4015,29 @@ impl EchoState {
             for t in tracks {
                 if let Some(url) = &t.thumbnail_url {
                     self.ensure_image(url, 160, cx);
+                }
+            }
+        }
+    }
+
+    fn prefetch_artist_images(&self, cx: &mut Context<Self>) {
+        if let LoadState::Loaded(detail) = &self.artist_detail {
+            if let Some(url) = &detail.thumbnail_url {
+                self.ensure_image(url, 320, cx);
+            }
+            for t in &detail.tracks {
+                if let Some(url) = &t.thumbnail_url {
+                    self.ensure_image(url, 160, cx);
+                }
+            }
+            for a in &detail.albums {
+                if let Some(url) = &a.thumbnail_url {
+                    self.ensure_image(url, 320, cx);
+                }
+            }
+            for sim in &detail.similar_artists {
+                if let Some(url) = &sim.thumbnail_url {
+                    self.ensure_image(url, 320, cx);
                 }
             }
         }
@@ -3722,20 +4148,20 @@ mod tests {
         let mut q = QueueState::default();
         q.play_list(vec![sample_track("a"), sample_track("b")], 0);
         assert_eq!(
-            q.next_with_mode(false, RepeatMode::One).map(|t| t.id),
+            q.next_with_mode(false, RepeatMode::One, true).map(|t| t.id),
             Some("a".to_string())
         );
         assert_eq!(
-            q.next_with_mode(false, RepeatMode::Off).map(|t| t.id),
+            q.next_with_mode(false, RepeatMode::Off, true).map(|t| t.id),
             Some("b".to_string())
         );
-        assert!(q.next_with_mode(false, RepeatMode::Off).is_none());
+        assert!(q.next_with_mode(false, RepeatMode::Off, true).is_none());
         assert_eq!(
-            q.next_with_mode(false, RepeatMode::All).map(|t| t.id),
+            q.next_with_mode(false, RepeatMode::All, true).map(|t| t.id),
             Some("a".to_string())
         );
         assert_eq!(
-            q.next_with_mode(true, RepeatMode::Off).map(|t| t.id),
+            q.next_with_mode(true, RepeatMode::Off, true).map(|t| t.id),
             Some("b".to_string())
         );
     }
@@ -3750,14 +4176,14 @@ mod tests {
         q.play_list(tracks, 2); // start at "c"
         assert_eq!(q.current_track().map(|t| t.id.as_str()), Some("c"));
 
-        q.set_shuffled(true);
+        q.set_shuffled(true, true);
         // Current track "c" stays active at index 0.
         assert_eq!(q.current_index, Some(0));
         assert_eq!(q.current_track().map(|t| t.id.as_str()), Some("c"));
         assert_eq!(q.tracks.len(), 5);
 
-        let next1 = q.next_with_mode(true, RepeatMode::Off).expect("next1");
-        let next2 = q.next_with_mode(true, RepeatMode::Off).expect("next2");
+        let next1 = q.next_with_mode(true, RepeatMode::Off, true).expect("next1");
+        let next2 = q.next_with_mode(true, RepeatMode::Off, true).expect("next2");
         assert_ne!(next1.id, "c");
         assert_ne!(next2.id, next1.id);
 
@@ -3766,9 +4192,43 @@ mod tests {
         assert_eq!(q.prev().map(|t| t.id), Some("c".to_string()));
 
         // Unshuffling restores original order and keeps "c" selected.
-        q.set_shuffled(false);
+        q.set_shuffled(false, true);
         let ids: Vec<&str> = q.tracks.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["a", "b", "c", "d", "e"]);
         assert_eq!(q.current_track().map(|t| t.id.as_str()), Some("c"));
+    }
+
+    #[test]
+    fn queue_radio_off_scopes_repeat_and_shuffle_to_playlist() {
+        let mut q = QueueState::default();
+        q.play_list(vec![sample_track("p1"), sample_track("p2")], 0);
+        q.append_up_next(vec![sample_track("r1"), sample_track("r2")]);
+        assert_eq!(q.playlist_end_idx, 2);
+        assert_eq!(q.tracks.len(), 4);
+
+        // With radio_enabled=false, Repeat::Off stops at p2 instead of entering r1.
+        assert_eq!(
+            q.next_with_mode(false, RepeatMode::Off, false).map(|t| t.id),
+            Some("p2".to_string())
+        );
+        assert!(q.next_with_mode(false, RepeatMode::Off, false).is_none());
+
+        // With radio_enabled=false, Repeat::All loops back to p1.
+        assert_eq!(
+            q.next_with_mode(false, RepeatMode::All, false).map(|t| t.id),
+            Some("p1".to_string())
+        );
+
+        // With radio_enabled=false, shuffle keeps radio tracks after playlist_end_idx untouched.
+        q.set_shuffled(true, false);
+        assert_eq!(q.tracks[2].id, "r1");
+        assert_eq!(q.tracks[3].id, "r2");
+
+        // With radio_enabled=true, playback advances into r1 after p2.
+        q.jump_to(1);
+        assert_eq!(
+            q.next_with_mode(false, RepeatMode::Off, true).map(|t| t.id),
+            Some("r1".to_string())
+        );
     }
 }

@@ -17,7 +17,23 @@ use crate::models::{
 use crate::services::storage::LocalStore;
 use crate::services::ytm::YouTubeMusicService;
 
-const LYRICS_CACHE_VERSION: &str = "v2";
+const LYRICS_CACHE_VERSION: &str = "v3";
+
+/// Selects the first synced (`RichWord` or `Line`) candidate if available, otherwise falls
+/// back to the first `Plain` candidate.
+#[cfg(test)]
+pub(crate) fn select_best_lyrics(candidates: impl IntoIterator<Item = LyricsData>) -> Option<LyricsData> {
+    let mut plain_fallback: Option<LyricsData> = None;
+    for data in candidates {
+        if data.sync_kind != SyncKind::Plain {
+            return Some(data);
+        }
+        if plain_fallback.is_none() {
+            plain_fallback = Some(data);
+        }
+    }
+    plain_fallback
+}
 
 fn cache_key(video_id: &str) -> String {
     format!("{LYRICS_CACHE_VERSION}:{video_id}")
@@ -207,6 +223,7 @@ impl LyricsService {
 
         let mut attempts = Vec::with_capacity(order.len());
         let mut last_err: Option<LyricsError> = None;
+        let mut plain_fallback: Option<LyricsData> = None;
 
         for pref in order {
             if !pref.enabled {
@@ -218,12 +235,17 @@ impl LyricsService {
                 .await
             {
                 Ok(Some(data)) => {
-                    let _ = self.store.put_cached_lyrics(&cache_key(video_id), &data);
                     attempts.push((pref.source, LyricsSourceAttemptStatus::Found));
-                    return Ok(LyricsFetchOutcome {
-                        data: Some(data),
-                        attempts,
-                    });
+                    if data.sync_kind != SyncKind::Plain {
+                        let _ = self.store.put_cached_lyrics(&cache_key(video_id), &data);
+                        return Ok(LyricsFetchOutcome {
+                            data: Some(data),
+                            attempts,
+                        });
+                    }
+                    if plain_fallback.is_none() {
+                        plain_fallback = Some(data);
+                    }
                 }
                 Ok(None) => {
                     attempts.push((pref.source, LyricsSourceAttemptStatus::NotFound));
@@ -234,6 +256,14 @@ impl LyricsService {
                     last_err = Some(err);
                 }
             }
+        }
+
+        if let Some(plain) = plain_fallback {
+            let _ = self.store.put_cached_lyrics(&cache_key(video_id), &plain);
+            return Ok(LyricsFetchOutcome {
+                data: Some(plain),
+                attempts,
+            });
         }
 
         if attempts
@@ -1301,5 +1331,32 @@ mod tests {
         assert_eq!(parsed.lines[0].start_ms, 12_340);
         assert_eq!(parsed.lines[0].text, "First NetEase line");
         assert_eq!(parsed.lines[1].start_ms, 16_780);
+    }
+
+    #[test]
+    fn synced_lyrics_preferred_over_earlier_plain_fallback() {
+        let plain_first = LyricsData {
+            source: LyricsSource::BetterLyricsUnison,
+            sync_kind: SyncKind::Plain,
+            lines: Vec::new(),
+        };
+        let synced_later = LyricsData {
+            source: LyricsSource::Lrclib,
+            sync_kind: SyncKind::Line,
+            lines: Vec::new(),
+        };
+        let chosen = select_best_lyrics([plain_first.clone(), synced_later.clone()])
+            .expect("should pick synced");
+        assert_eq!(chosen.source, LyricsSource::Lrclib);
+        assert_eq!(chosen.sync_kind, SyncKind::Line);
+
+        let plain_second = LyricsData {
+            source: LyricsSource::YouTubeMusic,
+            sync_kind: SyncKind::Plain,
+            lines: Vec::new(),
+        };
+        let fallback = select_best_lyrics([plain_first, plain_second]).expect("plain fallback");
+        assert_eq!(fallback.source, LyricsSource::BetterLyricsUnison);
+        assert_eq!(fallback.sync_kind, SyncKind::Plain);
     }
 }

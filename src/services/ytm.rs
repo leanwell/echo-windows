@@ -15,7 +15,7 @@ use serde_json::json;
 use tokio::sync::RwLock;
 
 use crate::error::YtmError;
-use crate::models::{AlbumItem, ArtistItem, SearchResults, Track};
+use crate::models::{AlbumItem, ArtistDetail, ArtistItem, SearchResults, Track};
 
 pub const MAX_SEARCH_QUERY_CHARS: usize = 160;
 
@@ -463,14 +463,34 @@ impl YouTubeMusicService {
         res.items.items.into_iter().next().map(map_album)
     }
 
-    pub async fn fetch_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>, YtmError> {
+    pub async fn fetch_artist_detail(&self, artist_id: &str) -> Result<ArtistDetail, YtmError> {
         let artist = self
             .client
             .query()
             .music_artist(artist_id, false)
             .await
             .map_err(|e| YtmError::Request(e.to_string()))?;
-        Ok(artist.tracks.into_iter().map(map_track).collect())
+        let mut tracks: Vec<Track> = artist.tracks.into_iter().map(map_track).collect();
+        dedup_tracks(&mut tracks);
+        let mut albums: Vec<AlbumItem> = artist.albums.into_iter().map(map_album).collect();
+        for pl in artist.playlists {
+            albums.push(map_playlist_item(pl));
+        }
+        let similar_artists = artist
+            .similar_artists
+            .into_iter()
+            .map(map_artist)
+            .collect();
+        Ok(ArtistDetail {
+            id: artist.id,
+            name: artist.name,
+            thumbnail_url: best_thumbnail(&artist.header_image),
+            description: artist.description,
+            subscriber_count: artist.subscriber_count,
+            tracks,
+            albums,
+            similar_artists,
+        })
     }
 
     pub async fn fetch_up_next(&self, video_id: &str) -> Result<Vec<Track>, YtmError> {

@@ -15,6 +15,7 @@ use lru::LruCache;
 use parking_lot::Mutex;
 use reqwest::Client;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 
 use crate::error::StorageError;
 use crate::models::{
@@ -24,6 +25,15 @@ use crate::models::{
 const MAX_MEMORY_IMAGES: usize = 256;
 const MAX_DISK_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
 static PRUNE_WRITE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+const HOME_FEEDS_CACHE_KEY: &str = "home_feeds_cache";
+
+#[derive(Serialize, Deserialize)]
+struct CachedHomeFeeds {
+    cached_at: i64,
+    tracks: Vec<Track>,
+    playlists: Vec<AlbumItem>,
+}
 
 /// Escapes SQLite `LIKE` wildcards (`\`, `%`, `_`) for queries using `ESCAPE '\'`.
 #[allow(dead_code)]
@@ -232,6 +242,46 @@ impl LocalStore {
             }
         }
         Ok(out)
+    }
+
+    pub fn recently_played_tracks(&self, limit: usize) -> Result<Vec<Track>, StorageError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT json FROM play_history ORDER BY last_played DESC, play_count DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for json in rows.flatten() {
+            if let Ok(track) = serde_json::from_str::<Track>(&json) {
+                out.push(track);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_cached_home_feeds(&self, max_age_secs: i64) -> Option<(Vec<Track>, Vec<AlbumItem>)> {
+        let raw = self.get_setting(HOME_FEEDS_CACHE_KEY).ok().flatten()?;
+        let cached: CachedHomeFeeds = serde_json::from_str(&raw).ok()?;
+        let age = unix_now().saturating_sub(cached.cached_at);
+        if age <= max_age_secs {
+            Some((cached.tracks, cached.playlists))
+        } else {
+            None
+        }
+    }
+
+    pub fn put_cached_home_feeds(
+        &self,
+        tracks: &[Track],
+        playlists: &[AlbumItem],
+    ) -> Result<(), StorageError> {
+        let payload = CachedHomeFeeds {
+            cached_at: unix_now(),
+            tracks: tracks.to_vec(),
+            playlists: playlists.to_vec(),
+        };
+        let json = serde_json::to_string(&payload)?;
+        self.set_setting(HOME_FEEDS_CACHE_KEY, &json)
     }
 
     pub fn remove_play_history(&self, track_id: &str) -> Result<(), StorageError> {
@@ -877,5 +927,46 @@ mod tests {
             .list_dismissed_home_tracks()
             .expect("list dismissed home tracks");
         assert!(dismissed.contains("vid_rm"));
+    }
+
+    #[test]
+    fn recently_played_and_home_feed_cache_work() {
+        let store = LocalStore::open_in_memory().expect("in-memory sqlite");
+        let t1 = Track {
+            id: "r1".to_string(),
+            title: "First".to_string(),
+            artist: "Artist".to_string(),
+            artist_id: None,
+            album: None,
+            album_id: None,
+            year: None,
+            duration_secs: 120,
+            thumbnail_url: None,
+        };
+        let t2 = Track {
+            id: "r2".to_string(),
+            title: "Second".to_string(),
+            ..t1.clone()
+        };
+        store.record_play(&t1).expect("record t1");
+        store.record_play(&t2).expect("record t2");
+        let recent = store.recently_played_tracks(5).expect("recent");
+        assert_eq!(recent.len(), 2);
+
+        let pl = AlbumItem {
+            id: "pl1".to_string(),
+            title: "Top Mix".to_string(),
+            subtitle: "Mix".to_string(),
+            thumbnail_url: None,
+            is_playlist: true,
+        };
+        store
+            .put_cached_home_feeds(&[t1.clone(), t2], &[pl.clone()])
+            .expect("put home cache");
+        let (tracks, playlists) = store
+            .get_cached_home_feeds(900)
+            .expect("cached home feeds should hit");
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(playlists, vec![pl]);
     }
 }

@@ -56,6 +56,31 @@ impl CustomPlaylist {
             is_playlist: true,
         }
     }
+
+    /// Returns up to 4 unique track thumbnail URLs for a 2x2 collage when no custom cover is set.
+    pub fn collage_urls(&self) -> Vec<String> {
+        if self
+            .cover_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Vec::new();
+        }
+        let mut urls = Vec::with_capacity(4);
+        for track in &self.tracks {
+            let Some(url) = track.thumbnail_url.as_deref().map(str::trim) else {
+                continue;
+            };
+            if url.is_empty() || urls.iter().any(|existing: &String| existing == url) {
+                continue;
+            }
+            urls.push(url.to_string());
+            if urls.len() == 4 {
+                break;
+            }
+        }
+        urls
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +88,18 @@ pub struct ArtistItem {
     pub id: String,
     pub name: String,
     pub thumbnail_url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtistDetail {
+    pub id: String,
+    pub name: String,
+    pub thumbnail_url: Option<String>,
+    pub description: Option<String>,
+    pub subscriber_count: Option<u64>,
+    pub tracks: Vec<Track>,
+    pub albums: Vec<AlbumItem>,
+    pub similar_artists: Vec<ArtistItem>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -324,10 +361,94 @@ pub enum SettingsTab {
     Look,
     Motion,
     Audio,
+    Equalizer,
     Karaoke,
     Lyrics,
     Display,
     About,
+}
+
+pub const EQ_BAND_FREQS: [f32; 10] = [
+    32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+];
+
+pub const EQ_BAND_LABELS: [&str; 10] = [
+    "32 Hz", "64 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum EqPreset {
+    #[default]
+    Flat,
+    BassBoost,
+    Vocal,
+    TrebleBoost,
+    Acoustic,
+    Electronic,
+    Custom,
+}
+
+impl EqPreset {
+    pub fn all_presets() -> [Self; 6] {
+        [
+            Self::Flat,
+            Self::BassBoost,
+            Self::Vocal,
+            Self::TrebleBoost,
+            Self::Acoustic,
+            Self::Electronic,
+        ]
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Flat => "Flat",
+            Self::BassBoost => "Bass Boost",
+            Self::Vocal => "Vocal",
+            Self::TrebleBoost => "Treble",
+            Self::Acoustic => "Acoustic",
+            Self::Electronic => "Electronic",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn gains_db(self) -> [f32; 10] {
+        match self {
+            Self::Flat | Self::Custom => [0.0; 10],
+            Self::BassBoost => [6.0, 5.0, 3.5, 1.5, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0],
+            Self::Vocal => [-2.0, -1.5, -0.5, 1.5, 3.5, 4.5, 4.0, 2.5, 1.0, 0.0],
+            Self::TrebleBoost => [0.0, 0.0, 0.0, 0.0, 0.5, 1.5, 3.0, 4.5, 5.5, 6.0],
+            Self::Acoustic => [2.5, 2.0, 1.0, 0.5, 1.5, 2.0, 2.5, 3.0, 2.5, 1.5],
+            Self::Electronic => [4.5, 4.0, 1.5, 0.0, -1.5, 0.5, 2.0, 3.5, 4.5, 5.0],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EqSettings {
+    pub enabled: bool,
+    pub preset: EqPreset,
+    pub bands_db: [f32; 10],
+}
+
+impl Default for EqSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: EqPreset::Flat,
+            bands_db: [0.0; 10],
+        }
+    }
+}
+
+impl EqSettings {
+    pub fn clamped(mut self) -> Self {
+        for g in &mut self.bands_db {
+            *g = g.clamp(-12.0, 12.0);
+        }
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -641,6 +762,7 @@ pub struct EchoPreferencesExport {
     pub shader_settings: ShaderSettings,
     pub motion_settings: MotionSettings,
     pub karaoke_settings: KaraokeSettings,
+    pub eq_settings: EqSettings,
     pub crossfade_enabled: bool,
     pub crossfade_intensity: f32,
 }
@@ -653,6 +775,7 @@ impl Default for EchoPreferencesExport {
             shader_settings: ShaderSettings::default(),
             motion_settings: MotionSettings::default(),
             karaoke_settings: KaraokeSettings::default(),
+            eq_settings: EqSettings::default(),
             crossfade_enabled: false,
             crossfade_intensity: 0.50,
         }
@@ -695,7 +818,54 @@ pub enum Route {
     Saved,
     Search,
     CollectionDetail(AlbumItem),
+    ArtistDetail(ArtistItem),
     Expanded(ExpandedTab),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseUpdateInfo {
+    pub version: String,
+    pub tag: String,
+    pub name: String,
+    pub notes: String,
+    pub release_url: String,
+    pub download_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum UpdateCheckState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        current: String,
+    },
+    Available(ReleaseUpdateInfo),
+    Error(String),
+}
+
+fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+    let core = raw
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Returns true when `latest_tag` represents a strictly newer `major.minor.patch` version.
+pub fn is_newer_semver(latest_tag: &str, current_version: &str) -> bool {
+    match (
+        parse_semver_triplet(latest_tag),
+        parse_semver_triplet(current_version),
+    ) {
+        (Some(latest), Some(current)) => latest > current,
+        _ => false,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -780,5 +950,57 @@ mod tests {
                 .iter()
                 .any(|p| p.source == LyricsSource::NetEase && p.enabled)
         );
+    }
+
+    #[test]
+    fn custom_playlist_collage_urls_dedupes_and_respects_custom_cover() {
+        let mk_track = |id: &str, url: Option<&str>| Track {
+            id: id.to_string(),
+            title: id.to_string(),
+            artist: "Artist".to_string(),
+            artist_id: None,
+            album: None,
+            album_id: None,
+            year: None,
+            duration_secs: 180,
+            thumbnail_url: url.map(str::to_string),
+        };
+        let mut pl = CustomPlaylist {
+            id: "local-pl-1".to_string(),
+            name: "Mix".to_string(),
+            cover_url: None,
+            tracks: vec![
+                mk_track("t1", Some("https://img/1.jpg")),
+                mk_track("t2", Some("https://img/1.jpg")),
+                mk_track("t3", None),
+                mk_track("t4", Some("https://img/2.jpg")),
+                mk_track("t5", Some("https://img/3.jpg")),
+                mk_track("t6", Some("https://img/4.jpg")),
+                mk_track("t7", Some("https://img/5.jpg")),
+            ],
+            created_at: 0,
+            updated_at: 0,
+        };
+        assert_eq!(
+            pl.collage_urls(),
+            vec![
+                "https://img/1.jpg",
+                "https://img/2.jpg",
+                "https://img/3.jpg",
+                "https://img/4.jpg",
+            ]
+        );
+        pl.cover_url = Some("https://img/custom.jpg".to_string());
+        assert!(pl.collage_urls().is_empty());
+    }
+
+    #[test]
+    fn semver_update_comparison_handles_tags_and_prereleases() {
+        assert!(is_newer_semver("v0.2.0", "0.1.0"));
+        assert!(is_newer_semver("0.1.1", "0.1.0"));
+        assert!(is_newer_semver("v1.0.0", "0.9.9"));
+        assert!(!is_newer_semver("v0.1.0", "0.1.0"));
+        assert!(!is_newer_semver("v0.0.9", "0.1.0"));
+        assert!(!is_newer_semver("invalid-tag", "0.1.0"));
     }
 }

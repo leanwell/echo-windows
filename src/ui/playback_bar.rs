@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Bounds, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit,
-    ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, StyledImage as _,
-    Window, canvas, div, img, px, relative, svg,
+    App, Bounds, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ObjectFit, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage as _, Window, canvas, div, img, px, relative, svg,
 };
 
 use crate::models::{RepeatMode, format_millis};
@@ -20,6 +20,10 @@ pub struct PlaybackBarState {
     pub seeker_hover_frac: Rc<Cell<Option<f32>>>,
     pub seeker_dragging: Rc<Cell<bool>>,
     pub volume_popover_open: bool,
+    pub volume_btn_hovered: Rc<Cell<bool>>,
+    pub volume_slider_hovered: Rc<Cell<bool>>,
+    pub volume_btn_focused: Rc<Cell<bool>>,
+    pub volume_focus_handle: FocusHandle,
     pub volume_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub volume_tip_visible: Rc<Cell<bool>>,
     pub volume_tip_fading: Rc<Cell<bool>>,
@@ -35,13 +39,17 @@ pub struct PlaybackBarState {
 }
 
 impl PlaybackBarState {
-    pub fn new() -> Self {
+    pub fn new(volume_focus_handle: FocusHandle) -> Self {
         Self {
             seeker_bounds: Rc::new(Cell::new(None)),
             seeker_hovered: Rc::new(Cell::new(false)),
             seeker_hover_frac: Rc::new(Cell::new(None)),
             seeker_dragging: Rc::new(Cell::new(false)),
             volume_popover_open: false,
+            volume_btn_hovered: Rc::new(Cell::new(false)),
+            volume_slider_hovered: Rc::new(Cell::new(false)),
+            volume_btn_focused: Rc::new(Cell::new(false)),
+            volume_focus_handle,
             volume_bounds: Rc::new(Cell::new(None)),
             volume_tip_visible: Rc::new(Cell::new(false)),
             volume_tip_fading: Rc::new(Cell::new(false)),
@@ -58,7 +66,7 @@ impl PlaybackBarState {
     }
 }
 
-fn marquee_offset(
+pub(crate) fn marquee_offset(
     view_w: f32,
     content_w: f32,
     elapsed_secs: f32,
@@ -231,6 +239,7 @@ pub fn render_playback_bar(
     bar_state: &mut PlaybackBarState,
     frosted_opacity: f32,
     on_toggle_volume_popover: impl Fn(&mut App) + 'static,
+    on_volume_hover_change: impl Fn(bool, &mut App) + Clone + 'static,
     on_volume_adjust: impl Fn(&mut App) + Clone + 'static,
     on_bar_change: impl Fn(&mut App) + Clone + 'static,
     window: &Window,
@@ -319,6 +328,12 @@ pub fn render_playback_bar(
     )
     .clamp(0.0, 1.0);
     let popover_visible = popover_open || popover_t > 0.01;
+    if !popover_visible {
+        bar_state.volume_slider_hovered.set(false);
+    }
+    let vol_btn_hovered_ref = bar_state.volume_btn_hovered.clone();
+    let vol_slider_hovered_ref = bar_state.volume_slider_hovered.clone();
+    let vol_focus_handle = bar_state.volume_focus_handle.clone();
 
     let show_seeker_hover = current.is_some()
         && (bar_state.seeker_hovered.get() || bar_state.seeker_dragging.get());
@@ -1042,6 +1057,15 @@ pub fn render_playback_bar(
                                             .items_center()
                                             .overflow_hidden()
                                             .cursor_pointer()
+                                            .on_hover({
+                                                let slider_hov = vol_slider_hovered_ref.clone();
+                                                let hover_cb = on_volume_hover_change.clone();
+                                                move |hovered, _, cx| {
+                                                    if slider_hov.replace(*hovered) != *hovered {
+                                                        hover_cb(*hovered, cx);
+                                                    }
+                                                }
+                                            })
                                             .on_click(|_, _, cx| cx.stop_propagation())
                                             .on_mouse_down(MouseButton::Left, {
                                                 let bounds_cell = volume_bounds_ref.clone();
@@ -1083,19 +1107,31 @@ pub fn render_playback_bar(
                                             .on_mouse_up(MouseButton::Left, {
                                                 let dragging_cell = volume_dragging_ref.clone();
                                                 let adjust_cb = on_volume_adjust.clone();
+                                                let hover_cb = on_volume_hover_change.clone();
+                                                let btn_hov = vol_btn_hovered_ref.clone();
+                                                let slider_hov = vol_slider_hovered_ref.clone();
                                                 move |_, _, cx| {
                                                     cx.stop_propagation();
                                                     if dragging_cell.replace(false) {
                                                         adjust_cb(cx);
+                                                        if !btn_hov.get() && !slider_hov.get() {
+                                                            hover_cb(false, cx);
+                                                        }
                                                     }
                                                 }
                                             })
                                             .on_mouse_up_out(MouseButton::Left, {
                                                 let dragging_cell = volume_dragging_ref.clone();
                                                 let adjust_cb = on_volume_adjust.clone();
+                                                let hover_cb = on_volume_hover_change.clone();
+                                                let btn_hov = vol_btn_hovered_ref.clone();
+                                                let slider_hov = vol_slider_hovered_ref.clone();
                                                 move |_, _, cx| {
                                                     if dragging_cell.replace(false) {
                                                         adjust_cb(cx);
+                                                        if !btn_hov.get() && !slider_hov.get() {
+                                                            hover_cb(false, cx);
+                                                        }
                                                     }
                                                 }
                                             })
@@ -1175,6 +1211,7 @@ pub fn render_playback_bar(
                         .child({
                             let btn = div()
                                 .id("volume-toggle-popover")
+                                .track_focus(&vol_focus_handle)
                                 .size(s(42.0, scale))
                                 .rounded(s(21.0, scale))
                                 .flex()
@@ -1201,27 +1238,66 @@ pub fn render_playback_bar(
                                         state.update(cx, |s, cx| s.toggle_mute(cx));
                                     }
                                 });
-                            theme::apply_smooth_button_bg(
-                                btn,
-                                "volume-toggle-popover",
-                                popover_open,
-                                theme::transparent(),
-                                theme::active_pill(),
-                                theme::glass_surface_hover(),
-                            )
-                            .child(
-                                svg()
-                                    .path("icons/volume.svg")
-                                    .size(s(28.0, scale))
-                                    .text_color(if muted {
-                                        theme::text_muted()
-                                    } else if popover_open {
-                                        theme::accent_seeker()
-                                    } else {
-                                        theme::text_primary()
-                                    }),
-                            )
+                            div()
+                                .id("volume-toggle-hover-wrap")
+                                .on_hover({
+                                    let btn_hov = vol_btn_hovered_ref.clone();
+                                    let hover_cb = on_volume_hover_change.clone();
+                                    move |hovered, _, cx| {
+                                        if btn_hov.replace(*hovered) != *hovered {
+                                            hover_cb(*hovered, cx);
+                                        }
+                                    }
+                                })
+                                .child(
+                                    theme::apply_smooth_button_bg(
+                                        btn,
+                                        "volume-toggle-popover",
+                                        popover_open,
+                                        theme::transparent(),
+                                        theme::active_pill(),
+                                        theme::glass_surface_hover(),
+                                    )
+                                    .child(
+                                        svg()
+                                            .path("icons/volume.svg")
+                                            .size(s(28.0, scale))
+                                            .text_color(if muted {
+                                                theme::text_muted()
+                                            } else if popover_open {
+                                                theme::accent_seeker()
+                                            } else {
+                                                theme::text_primary()
+                                            }),
+                                    ),
+                                )
                         }),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::marquee_offset;
+
+    #[test]
+    fn marquee_only_scrolls_when_text_overflows() {
+        let needed = Cell::new(false);
+        let (off_fit, loop_fit, _) = marquee_offset(200.0, 180.0, 4.0, 1.0, &needed);
+        assert_eq!(off_fit, 0.0);
+        assert!(!loop_fit);
+        assert!(!needed.get());
+
+        let (off_pause, loop_pause, gap) = marquee_offset(200.0, 320.0, 1.0, 1.0, &needed);
+        assert_eq!(off_pause, 0.0);
+        assert!(loop_pause);
+        assert!(needed.get());
+        assert!(gap >= 24.0);
+
+        let (off_scroll, loop_scroll, _) = marquee_offset(200.0, 320.0, 3.0, 1.0, &needed);
+        assert!(loop_scroll);
+        assert!(off_scroll > 0.0);
+    }
 }

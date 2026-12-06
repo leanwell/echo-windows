@@ -1,12 +1,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Entity, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ObjectFit, ParentElement, Pixels, Rgba, ScrollHandle, SharedString,
+    MouseButton, ObjectFit, ParentElement, Pixels, RenderImage, Rgba, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, StyledImage as _, TextRun, Window, canvas, div, font,
     hsla, img, point, px, relative, rgba, size, svg,
 };
@@ -88,6 +89,16 @@ pub struct ExpandedScrollHandles {
     pub fs_seeker_hovered: Rc<Cell<bool>>,
     pub fs_seeker_hover_frac: Rc<Cell<Option<f32>>>,
     pub fs_seeker_dragging: Rc<Cell<bool>>,
+    pub fs_marquee_start: Rc<Cell<Instant>>,
+    pub fs_marquee_track_id: Rc<RefCell<Option<String>>>,
+    pub fs_marquee_meta: Rc<RefCell<String>>,
+    pub fs_marquee_needed: Rc<Cell<bool>>,
+    pub fs_title_content_w: Rc<Cell<f32>>,
+    pub fs_meta_content_w: Rc<Cell<f32>>,
+    pub last_transition_seq: u64,
+    pub last_cover_image: Option<Arc<RenderImage>>,
+    pub outgoing_cover_image: Option<Arc<RenderImage>>,
+    pub transition_dir: i8,
     pub wave_start: Instant,
     pub line_transition_idx: Option<usize>,
     pub prev_active_idx: Option<usize>,
@@ -144,6 +155,16 @@ impl ExpandedScrollHandles {
             fs_seeker_hovered: Rc::new(Cell::new(false)),
             fs_seeker_hover_frac: Rc::new(Cell::new(None)),
             fs_seeker_dragging: Rc::new(Cell::new(false)),
+            fs_marquee_start: Rc::new(Cell::new(Instant::now())),
+            fs_marquee_track_id: Rc::new(RefCell::new(None)),
+            fs_marquee_meta: Rc::new(RefCell::new(String::new())),
+            fs_marquee_needed: Rc::new(Cell::new(false)),
+            fs_title_content_w: Rc::new(Cell::new(0.0)),
+            fs_meta_content_w: Rc::new(Cell::new(0.0)),
+            last_transition_seq: 0,
+            last_cover_image: None,
+            outgoing_cover_image: None,
+            transition_dir: 0,
             wave_start: Instant::now(),
             line_transition_idx: None,
             prev_active_idx: None,
@@ -311,6 +332,8 @@ pub fn render_expanded(
         is_saved,
         is_fullscreen,
         seeker_color,
+        track_transition_seq,
+        track_transition_dir,
     ) = {
         let state = state_entity.read(cx);
         let cur = state.current_track().cloned();
@@ -336,8 +359,41 @@ pub fn render_expanded(
             saved,
             state.expanded_fullscreen,
             theme::seekbar_color(state.shader_settings, state.ambient_palette),
+            state.track_transition_seq,
+            state.track_transition_dir,
         )
     };
+
+    if track_transition_seq != handles.last_transition_seq {
+        if handles.last_transition_seq != 0 {
+            handles.outgoing_cover_image = handles.last_cover_image.take();
+            motion::trigger_from("expanded-cover-transition", 0.0, 1.0, MotionProfile::Route);
+            motion::trigger_from("expanded-lyrics-transition", 0.0, 1.0, MotionProfile::Route);
+        }
+        handles.last_transition_seq = track_transition_seq;
+        handles.transition_dir = track_transition_dir;
+    }
+    if cover_image.is_some() {
+        handles.last_cover_image = cover_image.clone();
+    }
+
+    let sleek_transitions = motion::current_settings().sleek_curves;
+    let cover_t = if sleek_transitions {
+        motion::spring_initial("expanded-cover-transition", 1.0, 1.0, MotionProfile::Route)
+            .clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if cover_t >= 0.995 {
+        handles.outgoing_cover_image = None;
+    } else {
+        window.request_animation_frame();
+    }
+    let dir_f = if handles.transition_dir < 0 { -1.0 } else { 1.0 };
+
+    if !is_fullscreen {
+        handles.fs_marquee_needed.set(false);
+    }
 
     let viewport = window.viewport_size();
     let vp_w = f32::from(viewport.width).max(360.0);
@@ -408,13 +464,54 @@ pub fn render_expanded(
                 notify_hover(cx);
             }
         })
-        .when_some(cover_image, |el, render_img| {
-            el.child(
-                img(render_img)
-                    .size_full()
-                    .object_fit(ObjectFit::Cover)
-                    .rounded(s(16.0, scale)),
-            )
+        .when(cover_t < 0.995, |el| {
+            let slide_px = sf(38.0, scale);
+            let outgoing = handles.outgoing_cover_image.clone();
+            let incoming = cover_image.clone();
+            el.when_some(outgoing, |el, prev_img| {
+                let inset = px(6.0 * cover_t * scale);
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .ml(px(-dir_f * slide_px * cover_t))
+                        .p(inset)
+                        .opacity((1.0 - cover_t).clamp(0.0, 1.0))
+                        .child(
+                            img(prev_img)
+                                .size_full()
+                                .object_fit(ObjectFit::Cover)
+                                .rounded(s(16.0, scale)),
+                        ),
+                )
+            })
+            .when_some(incoming, |el, next_img| {
+                let inset = px(6.0 * (1.0 - cover_t) * scale);
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .ml(px(dir_f * slide_px * (1.0 - cover_t)))
+                        .p(inset)
+                        .opacity(cover_t)
+                        .child(
+                            img(next_img)
+                                .size_full()
+                                .object_fit(ObjectFit::Cover)
+                                .rounded(s(16.0, scale)),
+                        ),
+                )
+            })
+        })
+        .when(cover_t >= 0.995, |el| {
+            el.when_some(cover_image, |el, render_img| {
+                el.child(
+                    img(render_img)
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .rounded(s(16.0, scale)),
+                )
+            })
         })
         .when(is_mobile && cover_hovered && current.is_some(), |el| {
             let st_lyr = state_entity.clone();
@@ -899,6 +996,82 @@ pub fn render_expanded(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_fullscreen_marquee_line(
+    id: &'static str,
+    text: String,
+    font_size: Pixels,
+    line_h: Pixels,
+    weight: FontWeight,
+    color: gpui::Rgba,
+    view_w: f32,
+    content_cell: Rc<Cell<f32>>,
+    elapsed_secs: f32,
+    scale: f32,
+    needed: &Cell<bool>,
+) -> impl IntoElement {
+    let (offset, looping, gap) = crate::ui::playback_bar::marquee_offset(
+        view_w,
+        content_cell.get(),
+        elapsed_secs,
+        scale,
+        needed,
+    );
+    let make_text = |measure: Option<Rc<Cell<f32>>>, suffix: &str| {
+        div()
+            .id(SharedString::from(format!("{id}-{suffix}")))
+            .relative()
+            .flex_none()
+            .whitespace_nowrap()
+            .text_size(font_size)
+            .font_weight(weight)
+            .text_color(color)
+            .child(text.clone())
+            .when_some(measure, |el, cell| {
+                el.child(
+                    canvas(
+                        move |bounds, _, _| {
+                            let w = f32::from(bounds.size.width);
+                            if (cell.get() - w).abs() > 0.5 {
+                                cell.set(w);
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .size_full()
+                    .absolute()
+                    .inset_0(),
+                )
+            })
+    };
+
+    let container = div().id(id).w_full().h(line_h).relative().overflow_hidden();
+    if looping {
+        container.child(
+            div()
+                .absolute()
+                .top_0()
+                .left(px(-offset))
+                .h_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(make_text(Some(content_cell), "primary"))
+                .child(div().flex_none().w(px(gap)))
+                .child(make_text(None, "dup")),
+        )
+    } else {
+        container.child(
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(make_text(Some(content_cell), "static")),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_fullscreen_controls(
     state_entity: &Entity<EchoState>,
     track: &Track,
@@ -937,6 +1110,20 @@ fn render_fullscreen_controls(
         parts.join("  ·  ")
     };
 
+    if handles.fs_marquee_track_id.borrow().as_deref() != Some(track.id.as_str()) {
+        *handles.fs_marquee_track_id.borrow_mut() = Some(track.id.clone());
+        *handles.fs_marquee_meta.borrow_mut() = meta.clone();
+        handles.fs_marquee_start.set(Instant::now());
+        handles.fs_title_content_w.set(0.0);
+        handles.fs_meta_content_w.set(0.0);
+    } else if *handles.fs_marquee_meta.borrow() != meta {
+        *handles.fs_marquee_meta.borrow_mut() = meta.clone();
+        handles.fs_meta_content_w.set(0.0);
+    }
+    handles.fs_marquee_needed.set(false);
+    let fs_elapsed = handles.fs_marquee_start.get().elapsed().as_secs_f32();
+    let view_w = f32::from(width);
+
     let seeker_bounds = handles.fs_seeker_bounds.clone();
     let seeker_hovered = handles.fs_seeker_hovered.clone();
     let seeker_hover_frac = handles.fs_seeker_hover_frac.clone();
@@ -962,25 +1149,32 @@ fn render_fullscreen_controls(
                 .flex_col()
                 .items_center()
                 .gap(s(3.0, scale))
-                .child(
-                    div()
-                        .w_full()
-                        .text_center()
-                        .text_size(s(22.0, scale))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme::text_primary())
-                        .truncate()
-                        .child(track.title.clone()),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .text_center()
-                        .text_size(s(14.0, scale))
-                        .text_color(theme::text_secondary())
-                        .truncate()
-                        .child(meta),
-                ),
+                .child(render_fullscreen_marquee_line(
+                    "fs-meta-title",
+                    track.title.clone(),
+                    s(22.0, scale),
+                    s(30.0, scale),
+                    FontWeight::BOLD,
+                    theme::text_primary(),
+                    view_w,
+                    handles.fs_title_content_w.clone(),
+                    fs_elapsed,
+                    scale,
+                    &handles.fs_marquee_needed,
+                ))
+                .child(render_fullscreen_marquee_line(
+                    "fs-meta-subtitle",
+                    meta,
+                    s(14.0, scale),
+                    s(20.0, scale),
+                    FontWeight::NORMAL,
+                    theme::text_secondary(),
+                    view_w,
+                    handles.fs_meta_content_w.clone(),
+                    fs_elapsed,
+                    scale,
+                    &handles.fs_marquee_needed,
+                )),
         )
         .child(
             div()
@@ -1406,7 +1600,14 @@ fn render_up_next(
     let current_idx = state.queue.current_index;
     let start_idx = current_idx.unwrap_or(0);
     let visible_len = state.queue.tracks.len().saturating_sub(start_idx);
+    let playlist_end_idx = state.queue.playlist_end_idx.min(state.queue.tracks.len());
+    let radio_enabled = state.radio_enabled;
+    let has_radio_tracks = playlist_end_idx < state.queue.tracks.len();
+    let sep_before_first_radio = playlist_end_idx > start_idx && has_radio_tracks;
+    let sep_at_top = playlist_end_idx <= start_idx && has_radio_tracks;
+    let sep_at_bottom = !has_radio_tracks;
     let row_pitch = sf(70.0, scale) + sf(10.0, scale);
+    let sep_pitch = sf(34.0, scale) + sf(10.0, scale);
     let dragging_active = handles.drag_active.get();
     let drag_src = handles.drag_source_idx.get();
     let drag_dst = handles.drag_target_idx.get();
@@ -1552,7 +1753,7 @@ fn render_up_next(
                 cx.stop_propagation();
                 open_upnext_menu_row(event.position, cx);
             });
-        theme::apply_smooth_hover(row, row_id, base_bg, theme::glass_surface_hover())
+        let row_el = theme::apply_smooth_hover(row, row_id, base_bg, theme::glass_surface_hover())
             .when(show_divider_above, |el| {
                 el.child(
                     div()
@@ -1678,7 +1879,23 @@ fn render_up_next(
                                     .text_color(theme::text_secondary()),
                             )
                     }),
-            )
+            );
+        if sep_before_first_radio && idx == playlist_end_idx {
+            div()
+                .flex()
+                .flex_col()
+                .gap(s(10.0, scale))
+                .child(render_queue_radio_separator(
+                    state_entity,
+                    radio_enabled,
+                    true,
+                    scale,
+                ))
+                .child(row_el)
+                .into_any_element()
+        } else {
+            row_el.into_any_element()
+        }
     });
 
     div()
@@ -1718,7 +1935,19 @@ fn render_up_next(
                     } else {
                         (-f32::from(scroll.offset().y)).max(0.0)
                     };
-                    let rel_y = f32::from(event.position.y) - f32::from(bounds.origin.y) + scroll_y;
+                    let raw_rel_y = f32::from(event.position.y) - f32::from(bounds.origin.y) + scroll_y;
+                    let rel_y = if sep_at_top {
+                        (raw_rel_y - sep_pitch).max(0.0)
+                    } else if sep_before_first_radio {
+                        let boundary_y = (playlist_end_idx - start_idx) as f32 * row_pitch;
+                        if raw_rel_y > boundary_y {
+                            (raw_rel_y - sep_pitch).max(boundary_y)
+                        } else {
+                            raw_rel_y
+                        }
+                    } else {
+                        raw_rel_y
+                    };
                     let visual_target = ((rel_y / row_pitch).floor().max(0.0) as usize)
                         .min(visible_len.saturating_sub(1));
                     let target = start_idx + visual_target;
@@ -1773,7 +2002,23 @@ fn render_up_next(
                 .flex()
                 .flex_col()
                 .gap(s(10.0, scale))
+                .when(sep_at_top, |el| {
+                    el.child(render_queue_radio_separator(
+                        state_entity,
+                        radio_enabled,
+                        true,
+                        scale,
+                    ))
+                })
                 .children(rows_iter)
+                .when(sep_at_bottom, |el| {
+                    el.child(render_queue_radio_separator(
+                        state_entity,
+                        radio_enabled,
+                        false,
+                        scale,
+                    ))
+                })
                 .child(
                     canvas(
                         move |bounds, _, _| {
@@ -1803,7 +2048,23 @@ fn render_up_next(
                         .flex()
                         .flex_col()
                         .gap(s(10.0, scale))
-                        .children(rows_iter),
+                        .when(sep_at_top, |el| {
+                            el.child(render_queue_radio_separator(
+                                state_entity,
+                                radio_enabled,
+                                true,
+                                scale,
+                            ))
+                        })
+                        .children(rows_iter)
+                        .when(sep_at_bottom, |el| {
+                            el.child(render_queue_radio_separator(
+                                state_entity,
+                                radio_enabled,
+                                false,
+                                scale,
+                            ))
+                        }),
                 )
                 .child(
                     canvas(
@@ -1831,6 +2092,94 @@ fn render_up_next(
                 scroll_for_top,
             ))
         })
+        .into_any_element()
+}
+
+fn render_queue_radio_separator(
+    state_entity: &Entity<EchoState>,
+    radio_enabled: bool,
+    has_radio_tracks: bool,
+    scale: f32,
+) -> AnyElement {
+    let label = if !radio_enabled {
+        "AUTOPLAY · OFF"
+    } else if has_radio_tracks {
+        "AUTOPLAY · RECOMMENDED"
+    } else {
+        "AUTOPLAY RADIO"
+    };
+    let toggle_label = if radio_enabled {
+        "Radio: On"
+    } else {
+        "Radio: Off"
+    };
+
+    div()
+        .w_full()
+        .h(s(34.0, scale))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(s(10.0, scale))
+        .child(div().flex_1().h(px(1.0)).bg(theme::glass_border()))
+        .child(
+            div()
+                .flex_none()
+                .text_size(s(10.5, scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if radio_enabled {
+                    theme::text_secondary()
+                } else {
+                    theme::text_muted()
+                })
+                .child(label),
+        )
+        .child({
+            let st = state_entity.clone();
+            let btn = div()
+                .id("upnext-radio-toggle")
+                .flex_none()
+                .px(s(10.0, scale))
+                .py(s(4.0, scale))
+                .rounded(s(12.0, scale))
+                .border_1()
+                .border_color(if radio_enabled {
+                    theme::glass_rim_border()
+                } else {
+                    theme::glass_border()
+                })
+                .cursor_pointer()
+                .text_size(s(11.0, scale))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if radio_enabled {
+                    theme::text_primary()
+                } else {
+                    theme::text_secondary()
+                })
+                .tooltip(move |_, cx| {
+                    theme::TooltipPill::build(
+                        "Toggle recommended radio tracks after playlist ends",
+                        scale,
+                        cx,
+                    )
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    st.update(cx, |s, cx| s.toggle_radio(cx));
+                })
+                .child(toggle_label);
+            theme::apply_smooth_button_bg(
+                btn,
+                "upnext-radio-toggle",
+                radio_enabled,
+                theme::glass_surface(),
+                theme::active_pill(),
+                theme::glass_surface_hover(),
+            )
+        })
+        .child(div().flex_1().h(px(1.0)).bg(theme::glass_border()))
         .into_any_element()
 }
 
@@ -2121,20 +2470,29 @@ fn step_lyrics_scroll(
 
 fn render_intro_note_row(
     first_start_ms: u64,
-    adj_pos_ms: u64,
+    smooth_pos_ms: f64,
+    wave_elapsed: f32,
     center: bool,
     scale: f32,
 ) -> (AnyElement, bool) {
-    let (fill_frac, opacity, fading) = if adj_pos_ms < first_start_ms {
-        let frac = (adj_pos_ms as f32 / first_start_ms.max(1) as f32).clamp(0.0, 1.0);
+    let first_f = first_start_ms.max(1) as f64;
+    let (fill_frac, opacity, fading) = if smooth_pos_ms < first_f {
+        let raw = (smooth_pos_ms / first_f).clamp(0.0, 1.0) as f32;
+        let frac = (raw * 0.85 + (raw * raw * (3.0 - 2.0 * raw)) * 0.15).clamp(0.0, 1.0);
         (frac, 1.0f32, false)
     } else {
-        let fade_t = ((adj_pos_ms - first_start_ms) as f32 / 300.0).clamp(0.0, 1.0);
+        let fade_t = ((smooth_pos_ms - first_f) as f32 / 300.0).clamp(0.0, 1.0);
         let opacity = 1.0 - fade_t * fade_t * (3.0 - 2.0 * fade_t);
         (1.0, opacity, fade_t < 1.0)
     };
     let icon_size = sf(28.0, scale);
-    let fill_h = icon_size * fill_frac;
+    let slices: usize = 14;
+    let slice_w = icon_size / slices as f32;
+    let wave_amp = if fill_frac > 0.02 && fill_frac < 0.98 {
+        icon_size * 0.075 * (fill_frac * (1.0 - fill_frac) * 4.0).sqrt()
+    } else {
+        0.0
+    };
 
     let el = div()
         .flex_none()
@@ -2156,19 +2514,26 @@ fn render_intro_note_row(
                         .size(px(icon_size))
                         .text_color(white_alpha(0.28)),
                 )
-                .child(
+                .children((0..slices).map(|i| {
+                    let x = i as f32 * slice_w;
+                    let u = (i as f32 + 0.5) / slices as f32;
+                    let wave_y = wave_amp
+                        * ((u * std::f32::consts::TAU * 1.35 - wave_elapsed * 4.2).sin()
+                            + 0.35
+                                * (u * std::f32::consts::TAU * 2.5 + wave_elapsed * 2.6).cos());
+                    let slice_h = (icon_size * fill_frac + wave_y).clamp(0.0, icon_size);
                     div()
                         .absolute()
                         .bottom_0()
-                        .left_0()
-                        .w(px(icon_size))
-                        .h(px(fill_h))
+                        .left(px(x))
+                        .w(px(slice_w + 0.6))
+                        .h(px(slice_h))
                         .overflow_hidden()
                         .child(
                             div()
                                 .absolute()
                                 .bottom_0()
-                                .left_0()
+                                .left(px(-x))
                                 .size(px(icon_size))
                                 .child(
                                     svg()
@@ -2176,8 +2541,8 @@ fn render_intro_note_row(
                                         .size(px(icon_size))
                                         .text_color(white_alpha(1.0)),
                                 ),
-                        ),
-                ),
+                        )
+                })),
         )
         .into_any_element();
     (el, fading)
@@ -2485,8 +2850,13 @@ fn render_lyrics(
             let show_intro_note = data.sync_kind != SyncKind::Plain
                 && data.lines.first().is_some_and(|l| l.start_ms >= 2000);
             let (intro_row, intro_fading) = if show_intro_note {
-                let (el, fading) =
-                    render_intro_note_row(data.lines[0].start_ms, adj_pos_ms, center, scale);
+                let (el, fading) = render_intro_note_row(
+                    data.lines[0].start_ms,
+                    smooth_pos_ms,
+                    wave_elapsed,
+                    center,
+                    scale,
+                );
                 (Some(el), fading)
             } else {
                 (None, false)
@@ -2831,10 +3201,35 @@ fn render_lyrics(
         }
     };
 
+    let lyrics_t = if motion::current_settings().sleek_curves {
+        motion::spring_initial("expanded-lyrics-transition", 1.0, 1.0, MotionProfile::Route)
+            .clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if lyrics_t < 0.995 {
+        window.request_animation_frame();
+    }
+    let lyrics_dir_f = if handles.transition_dir < 0 { -1.0 } else { 1.0 };
+
     div()
         .size_full()
         .relative()
-        .child(body)
+        .child(if lyrics_t < 0.995 {
+            div()
+                .size_full()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .size_full()
+                        .opacity(lyrics_t)
+                        .mt(px(lyrics_dir_f * sf(18.0, scale) * (1.0 - lyrics_t)))
+                        .child(body),
+                )
+                .into_any_element()
+        } else {
+            body
+        })
         .child(render_lyrics_top_bar(
             state_entity,
             handles,

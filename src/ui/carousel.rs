@@ -105,10 +105,55 @@ pub struct CarouselCardData {
     pub title: String,
     pub subtitle: String,
     pub image: Option<Arc<RenderImage>>,
+    pub collage_images: Vec<Arc<RenderImage>>,
     pub is_saved: Option<bool>,
     pub on_open: CardAction,
     pub on_toggle_save: Option<CardAction>,
     pub on_more: Option<CardMoreAction>,
+}
+
+pub fn render_cover_collage(images: &[Arc<RenderImage>], radius: Pixels) -> AnyElement {
+    let q0 = images[0].clone();
+    let q1 = images[1].clone();
+    let q2 = images.get(2).cloned().unwrap_or_else(|| images[1].clone());
+    let q3 = images.get(3).cloned().unwrap_or_else(|| images[0].clone());
+
+    let cell = |im: Arc<RenderImage>| {
+        div()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .overflow_hidden()
+            .child(img(im).size_full().object_fit(ObjectFit::Cover))
+    };
+
+    div()
+        .size_full()
+        .rounded(radius)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .flex()
+                .flex_row()
+                .child(cell(q0))
+                .child(cell(q1)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .flex()
+                .flex_row()
+                .child(cell(q2))
+                .child(cell(q3)),
+        )
+        .into_any_element()
 }
 
 pub enum SectionStatus<'a> {
@@ -777,13 +822,18 @@ fn render_card_with_size(
             })
         })
         .on_click(move |_, _, cx| on_open(cx))
-        .when_some(card.image, |el, render_img| {
-            el.child(
-                img(render_img)
-                    .size_full()
-                    .object_fit(ObjectFit::Cover)
-                    .rounded(card_radius),
-            )
+        .when(card.collage_images.len() >= 2, |el| {
+            el.child(render_cover_collage(&card.collage_images, card_radius))
+        })
+        .when(card.collage_images.len() < 2, |el| {
+            el.when_some(card.image, |el, render_img| {
+                el.child(
+                    img(render_img)
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .rounded(card_radius),
+                )
+            })
         })
         .child(
             div()

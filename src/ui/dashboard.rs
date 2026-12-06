@@ -1,8 +1,10 @@
+use std::sync::Arc;
+
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Entity, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    Pixels, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, Window, div, img,
-    px, relative, svg,
+    Pixels, RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage as _,
+    Window, div, img, px, relative, svg,
 };
 
 use crate::models::{AlbumItem, ArtistItem, CustomPlaylist, LoadState, Route, Track, format_duration};
@@ -10,7 +12,7 @@ use crate::state::EchoState;
 use crate::ui::carousel::{
     CardHoverState, CarouselCardData, CarouselScrollState, ContextMenuItem, ContextMenuRequest,
     HoverCardFn, OpenContextMenuFn, SectionStatus, append_playlist_menu_items,
-    render_carousel_section, render_grid_section,
+    render_carousel_section, render_cover_collage, render_grid_section,
 };
 use crate::ui::theme::{self, s};
 
@@ -78,6 +80,15 @@ pub fn render_dashboard(
         Route::CollectionDetail(album) => {
             render_collection_detail(state_entity, vp_w, album, on_open_menu, cx)
         }
+        Route::ArtistDetail(artist) => render_artist_detail(
+            state_entity,
+            vp_w,
+            artist,
+            hover_state,
+            on_hover_card,
+            on_open_menu,
+            cx,
+        ),
         Route::Expanded(_) => div().into_any_element(),
     }
 }
@@ -99,7 +110,7 @@ fn render_home(
             message: msg.as_str(),
             on_retry: {
                 let entity = state_entity.clone();
-                Box::new(move |cx| entity.update(cx, |s, cx| s.load_home(cx)))
+                Box::new(move |cx| entity.update(cx, |s, cx| s.reload_home(cx)))
             },
         },
         LoadState::Loaded(tracks) => {
@@ -121,7 +132,7 @@ fn render_home(
             message: msg.as_str(),
             on_retry: {
                 let entity = state_entity.clone();
-                Box::new(move |cx| entity.update(cx, |s, cx| s.load_home(cx)))
+                Box::new(move |cx| entity.update(cx, |s, cx| s.reload_home(cx)))
             },
         },
         LoadState::Loaded(playlists) => {
@@ -141,6 +152,12 @@ fn render_home(
         .custom_playlists
         .iter()
         .map(|pl| custom_playlist_to_card(state_entity, pl, &on_open_menu, cx))
+        .collect();
+
+    let recently_played_cards: Vec<CarouselCardData> = state
+        .home_recently_played
+        .iter()
+        .map(|track| track_to_card(state_entity, track, &on_open_menu, true, cx))
         .collect();
 
     let pad_x = if f32::from(viewport_width) < 700.0 {
@@ -168,6 +185,17 @@ fn render_home(
             picks_status,
             scale,
         ))
+        .when(!recently_played_cards.is_empty(), |col| {
+            col.child(render_grid_section(
+                "home-recently-played",
+                "Recently Played",
+                viewport_width,
+                hover_state,
+                on_hover_card,
+                SectionStatus::Ready(recently_played_cards),
+                scale,
+            ))
+        })
         .when(!custom_playlist_cards.is_empty(), |col| {
             col.child(render_grid_section(
                 "home-custom-playlists",
@@ -688,22 +716,62 @@ fn render_collection_detail(
     let state = state_entity.read(cx);
     let scale = state.ui_scale;
     let is_custom_playlist = album.id.starts_with("local-pl-");
-    let album = if is_custom_playlist {
+    let custom_playlist_opt = if is_custom_playlist {
         state
             .custom_playlists
             .iter()
             .find(|p| p.id == album.id)
-            .map(CustomPlaylist::to_album_item)
-            .unwrap_or(album)
+            .cloned()
     } else {
-        album
+        None
     };
+    let album = custom_playlist_opt
+        .as_ref()
+        .map(CustomPlaylist::to_album_item)
+        .unwrap_or(album);
     let is_playlist = album.is_playlist;
     let is_saved = state.saved_album_ids.contains(&album.id);
     let cover_img = album
         .thumbnail_url
         .as_deref()
         .and_then(|u| state.get_image(u));
+    let detail_collage: Vec<Arc<RenderImage>> = custom_playlist_opt
+        .as_ref()
+        .map(|pl| {
+            pl.collage_urls()
+                .into_iter()
+                .filter_map(|u| state.get_image(&u))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let collection_meta = match &state.collection_tracks {
+        LoadState::Loaded(tracks) if !tracks.is_empty() => {
+            let total_secs: u32 = tracks.iter().map(|t| t.duration_secs).sum();
+            let mins = total_secs / 60;
+            let count = tracks.len();
+            let count_label = if count == 1 {
+                "1 song".to_string()
+            } else {
+                format!("{count} songs")
+            };
+            let runtime_label = if mins >= 60 {
+                format!("{} hr {} min", mins / 60, mins % 60)
+            } else if mins > 0 {
+                format!("{mins} min")
+            } else {
+                format!("{total_secs} sec")
+            };
+            let primary_track = (!is_custom_playlist).then(|| tracks.first()).flatten().cloned();
+            let year = primary_track.as_ref().and_then(|t| t.year.clone());
+            Some((format!("{count_label} · {runtime_label}"), primary_track, year))
+        }
+        _ => None,
+    };
+    let shuffle_tracks = match &state.collection_tracks {
+        LoadState::Loaded(tracks) if !tracks.is_empty() => Some(tracks.clone()),
+        _ => None,
+    };
 
     let tracks_view: AnyElement = match &state.collection_tracks {
         LoadState::Idle | LoadState::Loading => div()
@@ -829,8 +897,13 @@ fn render_collection_detail(
                         .border_1()
                         .border_color(theme::glass_border())
                         .overflow_hidden()
-                        .when_some(cover_img, |el, render_img| {
-                            el.child(img(render_img).size_full().object_fit(ObjectFit::Cover))
+                        .when(detail_collage.len() >= 2, |el| {
+                            el.child(render_cover_collage(&detail_collage, s(12.0, scale)))
+                        })
+                        .when(detail_collage.len() < 2, |el| {
+                            el.when_some(cover_img, |el, render_img| {
+                                el.child(img(render_img).size_full().object_fit(ObjectFit::Cover))
+                            })
                         }),
                 )
                 .child(
@@ -857,10 +930,60 @@ fn render_collection_detail(
                                 .text_color(theme::text_secondary())
                                 .child(album.subtitle.clone()),
                         )
+                        .when_some(collection_meta, |col, (stats, artist_track, year)| {
+                            col.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(s(8.0, scale))
+                                    .when_some(artist_track, |row, tr| {
+                                        let st = state_entity.clone();
+                                        let name = tr.artist.clone();
+                                        row.child(
+                                            div()
+                                                .id("collection-artist-link")
+                                                .px(s(10.0, scale))
+                                                .py(s(3.0, scale))
+                                                .rounded(s(12.0, scale))
+                                                .bg(theme::glass_surface())
+                                                .border_1()
+                                                .border_color(theme::glass_border())
+                                                .cursor_pointer()
+                                                .text_size(s(12.5, scale))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::text_primary())
+                                                .hover(|el| el.bg(theme::glass_surface_hover()))
+                                                .on_click(move |_, _, cx| {
+                                                    st.update(cx, |s, cx| {
+                                                        s.open_track_artist(tr.clone(), cx);
+                                                    });
+                                                })
+                                                .child(name),
+                                        )
+                                    })
+                                    .when_some(year, |row, yr| {
+                                        row.child(
+                                            div()
+                                                .text_size(s(13.0, scale))
+                                                .text_color(theme::text_muted())
+                                                .child(yr),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(s(13.0, scale))
+                                            .text_color(theme::text_muted())
+                                            .child(stats),
+                                    ),
+                            )
+                        })
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(s(12.0, scale))
                                 .mt(s(6.0, scale))
@@ -897,6 +1020,34 @@ fn render_collection_detail(
                                         btn,
                                         "collection-play-all",
                                         theme::active_pill(),
+                                        theme::glass_surface_hover(),
+                                    ))
+                                })
+                                .when_some(shuffle_tracks, |row, tracks| {
+                                    let btn = div()
+                                        .id("collection-shuffle-all")
+                                        .px(s(18.0, scale))
+                                        .py(s(9.0, scale))
+                                        .rounded(s(20.0, scale))
+                                        .border_1()
+                                        .border_color(theme::glass_border())
+                                        .cursor_pointer()
+                                        .text_size(s(14.0, scale))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_primary())
+                                        .on_click({
+                                            let entity = state_entity.clone();
+                                            move |_, _, cx| {
+                                                entity.update(cx, |s, cx| {
+                                                    s.play_tracks_shuffled(tracks.clone(), cx);
+                                                });
+                                            }
+                                        })
+                                        .child("Shuffle");
+                                    row.child(theme::apply_smooth_hover(
+                                        btn,
+                                        "collection-shuffle-all",
+                                        theme::glass_surface(),
                                         theme::glass_surface_hover(),
                                     ))
                                 })
@@ -996,6 +1147,400 @@ fn render_collection_detail(
         .into_any_element()
 }
 
+fn format_subscriber_count(count: u64) -> String {
+    if count >= 1_000_000 {
+        format!("{:.1}M subscribers", count as f64 / 1_000_000.0)
+    } else if count >= 1_000 {
+        format!("{:.1}K subscribers", count as f64 / 1_000.0)
+    } else {
+        format!("{count} subscribers")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_artist_detail(
+    state_entity: &Entity<EchoState>,
+    viewport_width: Pixels,
+    artist: ArtistItem,
+    hover_state: &CardHoverState,
+    on_hover_card: &HoverCardFn,
+    on_open_menu: OpenContextMenuFn,
+    cx: &mut App,
+) -> AnyElement {
+    let state = state_entity.read(cx);
+    let scale = state.ui_scale;
+    let vp_f = f32::from(viewport_width);
+    let pad_x = if vp_f < 700.0 { px(16.0) } else { s(33.0, scale) };
+    let compact_header = vp_f < 640.0;
+    let header_cover = if compact_header {
+        s(124.0, scale)
+    } else {
+        s(168.0, scale)
+    };
+
+    let detail_opt = match &state.artist_detail {
+        LoadState::Loaded(d) if d.id == artist.id => Some(d.clone()),
+        _ => None,
+    };
+    let cover_url = detail_opt
+        .as_ref()
+        .and_then(|d| d.thumbnail_url.as_deref())
+        .or(artist.thumbnail_url.as_deref());
+    let cover_img = cover_url.and_then(|u| state.get_image(u));
+
+    let subtitle_parts: Vec<String> = if let Some(detail) = &detail_opt {
+        let mut parts = Vec::new();
+        if let Some(subs) = detail.subscriber_count {
+            parts.push(format_subscriber_count(subs));
+        }
+        if !detail.tracks.is_empty() {
+            parts.push(format!("{} top songs", detail.tracks.len()));
+        }
+        if !detail.albums.is_empty() {
+            parts.push(format!("{} releases", detail.albums.len()));
+        }
+        if parts.is_empty() {
+            vec!["Artist".to_string()]
+        } else {
+            parts
+        }
+    } else {
+        vec!["Artist".to_string()]
+    };
+    let subtitle_line = subtitle_parts.join("  ·  ");
+    let description = detail_opt
+        .as_ref()
+        .and_then(|d| d.description.as_deref())
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(|d| {
+            let mut chars = d.chars();
+            let snippet: String = chars.by_ref().take(180).collect();
+            if chars.next().is_some() {
+                format!("{snippet}...")
+            } else {
+                snippet
+            }
+        });
+
+    let top_tracks = detail_opt.as_ref().map(|d| d.tracks.clone()).unwrap_or_default();
+    let album_cards: Vec<CarouselCardData> = detail_opt
+        .as_ref()
+        .map(|d| {
+            d.albums
+                .iter()
+                .map(|alb| album_to_card(state_entity, alb, &on_open_menu, cx))
+                .collect()
+        })
+        .unwrap_or_default();
+    let similar_cards: Vec<CarouselCardData> = detail_opt
+        .as_ref()
+        .map(|d| {
+            d.similar_artists
+                .iter()
+                .map(|sim| artist_to_card(state_entity, sim, cx))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let body_content: AnyElement = match &state.artist_detail {
+        LoadState::Idle | LoadState::Loading => div()
+            .flex()
+            .flex_col()
+            .gap(s(10.0, scale))
+            .children((0..6).map(|i| {
+                div()
+                    .id(SharedString::from(format!("artist-skel-{i}")))
+                    .h(s(64.0, scale))
+                    .w_full()
+                    .rounded(s(8.0, scale))
+                    .bg(theme::glass_surface())
+                    .border_1()
+                    .border_color(theme::glass_border())
+            }))
+            .into_any_element(),
+        LoadState::Error(msg) => div()
+            .p(s(20.0, scale))
+            .rounded(s(10.0, scale))
+            .bg(theme::glass_surface())
+            .border_1()
+            .border_color(theme::error_border())
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(s(15.0, scale))
+                    .text_color(theme::text_primary())
+                    .child(msg.clone()),
+            )
+            .child(
+                div()
+                    .id("artist-retry")
+                    .px(s(16.0, scale))
+                    .py(s(8.0, scale))
+                    .rounded(s(16.0, scale))
+                    .bg(theme::active_pill())
+                    .cursor_pointer()
+                    .text_size(s(14.0, scale))
+                    .text_color(theme::text_primary())
+                    .on_click({
+                        let entity = state_entity.clone();
+                        let art = artist.clone();
+                        move |_, _, cx| entity.update(cx, |s, cx| s.open_artist(art.clone(), cx))
+                    })
+                    .child("Retry"),
+            )
+            .into_any_element(),
+        LoadState::Loaded(_) => div()
+            .flex()
+            .flex_col()
+            .gap(s(32.0, scale))
+            .when(!top_tracks.is_empty(), |col| {
+                col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(s(14.0, scale))
+                        .child(
+                            div()
+                                .text_size(s(22.0, scale))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::text_primary())
+                                .child("Top Songs"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(s(10.0, scale))
+                                .children(top_tracks.iter().enumerate().map(|(idx, track)| {
+                                    render_track_row(
+                                        "artist-track",
+                                        state_entity,
+                                        &top_tracks,
+                                        idx,
+                                        track,
+                                        false,
+                                        false,
+                                        None,
+                                        &on_open_menu,
+                                        scale,
+                                        cx,
+                                    )
+                                })),
+                        ),
+                )
+            })
+            .when(!album_cards.is_empty(), |col| {
+                col.child(render_grid_section(
+                    "artist-albums",
+                    "Albums & Singles",
+                    viewport_width,
+                    hover_state,
+                    on_hover_card,
+                    SectionStatus::Ready(album_cards),
+                    scale,
+                ))
+            })
+            .when(!similar_cards.is_empty(), |col| {
+                col.child(render_grid_section(
+                    "artist-similar",
+                    "Similar Artists",
+                    viewport_width,
+                    hover_state,
+                    on_hover_card,
+                    SectionStatus::Ready(similar_cards),
+                    scale,
+                ))
+            })
+            .when(top_tracks.is_empty(), |col| {
+                col.child(
+                    div()
+                        .p(s(24.0, scale))
+                        .rounded(s(10.0, scale))
+                        .bg(theme::glass_surface())
+                        .text_size(s(15.0, scale))
+                        .text_color(theme::text_secondary())
+                        .child("No songs returned for this artist."),
+                )
+            })
+            .into_any_element(),
+    };
+
+    div()
+        .id("artist-detail-scroll")
+        .flex_1()
+        .w_full()
+        .overflow_y_scroll()
+        .px(pad_x)
+        .py(s(28.0, scale))
+        .flex()
+        .flex_col()
+        .gap(s(28.0, scale))
+        .child(
+            div()
+                .flex()
+                .when(compact_header, |el| el.flex_col().items_start())
+                .when(!compact_header, |el| el.flex_row().items_center())
+                .gap(s(22.0, scale))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(header_cover)
+                        .rounded(header_cover * 0.5)
+                        .bg(theme::glass_surface())
+                        .border_1()
+                        .border_color(theme::glass_border())
+                        .overflow_hidden()
+                        .when_some(cover_img, |el, render_img| {
+                            el.child(img(render_img).size_full().object_fit(ObjectFit::Cover))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(s(8.0, scale))
+                        .child(
+                            div()
+                                .text_size(if compact_header {
+                                    s(24.0, scale)
+                                } else {
+                                    s(34.0, scale)
+                                })
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::text_primary())
+                                .child(artist.name),
+                        )
+                        .child(
+                            div()
+                                .text_size(s(14.5, scale))
+                                .text_color(theme::text_secondary())
+                                .child(subtitle_line),
+                        )
+                        .when_some(description, |col, desc| {
+                            col.child(
+                                div()
+                                    .max_w(s(640.0, scale))
+                                    .text_size(s(13.0, scale))
+                                    .text_color(theme::text_muted())
+                                    .child(desc),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(s(12.0, scale))
+                                .mt(s(6.0, scale))
+                                .when(!top_tracks.is_empty(), |row| {
+                                    let play_tracks = top_tracks.clone();
+                                    let shuf_tracks = top_tracks.clone();
+                                    row.child({
+                                        let btn = div()
+                                            .id("artist-play-top")
+                                            .px(s(18.0, scale))
+                                            .py(s(9.0, scale))
+                                            .rounded(s(20.0, scale))
+                                            .border_1()
+                                            .border_color(theme::glass_border())
+                                            .cursor_pointer()
+                                            .text_size(s(14.0, scale))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .on_click({
+                                                let entity = state_entity.clone();
+                                                move |_, _, cx| {
+                                                    entity.update(cx, |s, cx| {
+                                                        s.play_tracks_at(
+                                                            play_tracks.clone(),
+                                                            0,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            })
+                                            .child("Play Top Songs");
+                                        theme::apply_smooth_hover(
+                                            btn,
+                                            "artist-play-top",
+                                            theme::active_pill(),
+                                            theme::glass_surface_hover(),
+                                        )
+                                    })
+                                    .child({
+                                        let btn = div()
+                                            .id("artist-shuffle-top")
+                                            .px(s(18.0, scale))
+                                            .py(s(9.0, scale))
+                                            .rounded(s(20.0, scale))
+                                            .border_1()
+                                            .border_color(theme::glass_border())
+                                            .cursor_pointer()
+                                            .text_size(s(14.0, scale))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .on_click({
+                                                let entity = state_entity.clone();
+                                                move |_, _, cx| {
+                                                    entity.update(cx, |s, cx| {
+                                                        s.play_tracks_shuffled(
+                                                            shuf_tracks.clone(),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            })
+                                            .child("Shuffle");
+                                        theme::apply_smooth_hover(
+                                            btn,
+                                            "artist-shuffle-top",
+                                            theme::glass_surface(),
+                                            theme::glass_surface_hover(),
+                                        )
+                                    })
+                                })
+                                .child({
+                                    let btn = div()
+                                        .id("artist-back")
+                                        .px(s(16.0, scale))
+                                        .py(s(9.0, scale))
+                                        .rounded(s(20.0, scale))
+                                        .border_1()
+                                        .border_color(theme::glass_border())
+                                        .cursor_pointer()
+                                        .text_size(s(14.0, scale))
+                                        .text_color(theme::text_secondary())
+                                        .on_click({
+                                            let entity = state_entity.clone();
+                                            move |_, _, cx| {
+                                                entity.update(cx, |s, cx| {
+                                                    let back = s.previous_dashboard_route.clone();
+                                                    s.set_route(back, cx);
+                                                });
+                                            }
+                                        })
+                                        .child("Back");
+                                    theme::apply_smooth_hover(
+                                        btn,
+                                        "artist-back",
+                                        theme::glass_surface(),
+                                        theme::glass_surface_hover(),
+                                    )
+                                }),
+                        ),
+                ),
+        )
+        .child(body_content)
+        .into_any_element()
+}
+
 fn artist_to_card(state_entity: &Entity<EchoState>, artist: &ArtistItem, cx: &App) -> CarouselCardData {
     let state = state_entity.read(cx);
     let image = artist
@@ -1008,6 +1553,7 @@ fn artist_to_card(state_entity: &Entity<EchoState>, artist: &ArtistItem, cx: &Ap
         title: artist.name.clone(),
         subtitle: "Artist".to_string(),
         image,
+        collage_images: Vec::new(),
         is_saved: None,
         on_open: {
             let entity = state_entity.clone();
@@ -1047,6 +1593,7 @@ fn track_to_card(
         title: track.title.clone(),
         subtitle: track.artist.clone(),
         image,
+        collage_images: Vec::new(),
         is_saved: Some(is_saved),
         on_open: {
             let entity = state_entity.clone();
@@ -1104,6 +1651,11 @@ fn custom_playlist_to_card(
         .thumbnail_url
         .as_deref()
         .and_then(|u| state.get_image(u));
+    let collage_images: Vec<Arc<RenderImage>> = playlist
+        .collage_urls()
+        .into_iter()
+        .filter_map(|u| state.get_image(&u))
+        .collect();
     let pl_id_play = playlist.id.clone();
     let pl_id_edit = playlist.id.clone();
     let pl_id_del = playlist.id.clone();
@@ -1118,6 +1670,7 @@ fn custom_playlist_to_card(
         title: album.title,
         subtitle: album.subtitle,
         image,
+        collage_images,
         is_saved: None,
         on_open: {
             let entity = state_entity.clone();
@@ -1198,6 +1751,7 @@ fn album_to_card(
         title: album.title.clone(),
         subtitle: album.subtitle.clone(),
         image,
+        collage_images: Vec::new(),
         is_saved: Some(is_saved),
         on_open: {
             let entity = state_entity.clone();

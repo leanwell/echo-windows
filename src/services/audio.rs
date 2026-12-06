@@ -17,7 +17,9 @@ use tokio::runtime::Runtime;
 use tokio::sync::{Semaphore, mpsc::UnboundedSender};
 
 use crate::error::AudioError;
-use crate::models::{KaraokeDspFallback, KaraokeMethod, KaraokeSettings};
+use crate::models::{
+    EQ_BAND_FREQS, EqSettings, KaraokeDspFallback, KaraokeMethod, KaraokeSettings,
+};
 use crate::services::ytm::{ResolvedStream, parse_content_range_total};
 
 const CHUNK_SIZE: u64 = 512 * 1024;
@@ -196,6 +198,7 @@ pub struct AudioHandle {
     tx: Sender<AudioCommand>,
     level_bits: Arc<AtomicU32>,
     karaoke_params: Arc<KaraokeDspParams>,
+    eq_params: Arc<EqDspParams>,
     cache: Arc<Mutex<AudioCache>>,
     download_sem: Arc<Semaphore>,
 }
@@ -207,18 +210,30 @@ impl AudioHandle {
         let level_worker = level_bits.clone();
         let karaoke_params = Arc::new(KaraokeDspParams::new(KaraokeSettings::default()));
         let karaoke_worker = karaoke_params.clone();
+        let eq_params = Arc::new(EqDspParams::new(EqSettings::default()));
+        let eq_worker = eq_params.clone();
         let cache = Arc::new(Mutex::new(AudioCache::new(
             std::env::temp_dir().join("echo-audio-cache"),
         )));
         let download_sem = Arc::new(Semaphore::new(2));
         thread::Builder::new()
             .name("echo-audio".to_string())
-            .spawn(move || run_audio_worker(rx, runtime, event_tx, level_worker, karaoke_worker))
+            .spawn(move || {
+                run_audio_worker(
+                    rx,
+                    runtime,
+                    event_tx,
+                    level_worker,
+                    karaoke_worker,
+                    eq_worker,
+                )
+            })
             .ok();
         Self {
             tx,
             level_bits,
             karaoke_params,
+            eq_params,
             cache,
             download_sem,
         }
@@ -238,6 +253,10 @@ impl AudioHandle {
 
     pub fn set_karaoke_dsp_bypass(&self, bypass: bool) {
         self.karaoke_params.set_dsp_bypass(bypass);
+    }
+
+    pub fn set_eq(&self, settings: EqSettings) {
+        self.eq_params.update(settings);
     }
 
     pub fn get_cached(&self, track_id: &str) -> Option<CachedAudioEntry> {
@@ -956,6 +975,215 @@ impl<S: Iterator<Item = f32>> Iterator for AudioLevelSource<S> {
     }
 }
 
+pub struct EqDspParams {
+    version: AtomicU64,
+    settings: Mutex<EqSettings>,
+}
+
+impl EqDspParams {
+    pub fn new(settings: EqSettings) -> Self {
+        Self {
+            version: AtomicU64::new(1),
+            settings: Mutex::new(settings.clamped()),
+        }
+    }
+
+    pub fn update(&self, settings: EqSettings) {
+        *self.settings.lock() = settings.clamped();
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    fn snapshot(&self) -> (u64, EqSettings) {
+        let v = self.version.load(Ordering::Acquire);
+        let s = *self.settings.lock();
+        (v, s)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct EqBiquadCoeffs {
+    active: bool,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+}
+
+impl EqBiquadCoeffs {
+    fn design(band_idx: usize, freq_hz: f32, gain_db: f32, sample_rate: u32) -> Self {
+        if gain_db.abs() < 0.05 || sample_rate == 0 {
+            return Self::default();
+        }
+        let sr = sample_rate as f32;
+        let w0 = TAU * freq_hz / sr;
+        if w0 <= 0.0 || w0 >= std::f32::consts::PI - 0.02 {
+            return Self::default();
+        }
+        let a_lin = 10.0f32.powf(gain_db.clamp(-12.0, 12.0) / 40.0);
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+
+        let (b0, b1, b2, a0, a1, a2) = if band_idx == 0 {
+            // Low-shelf (S = 1.0)
+            let alpha = sin_w0 * FRAC_1_SQRT_2;
+            let two_sqrt_a_alpha = 2.0 * a_lin.sqrt() * alpha;
+            (
+                a_lin * ((a_lin + 1.0) - (a_lin - 1.0) * cos_w0 + two_sqrt_a_alpha),
+                2.0 * a_lin * ((a_lin - 1.0) - (a_lin + 1.0) * cos_w0),
+                a_lin * ((a_lin + 1.0) - (a_lin - 1.0) * cos_w0 - two_sqrt_a_alpha),
+                (a_lin + 1.0) + (a_lin - 1.0) * cos_w0 + two_sqrt_a_alpha,
+                -2.0 * ((a_lin - 1.0) + (a_lin + 1.0) * cos_w0),
+                (a_lin + 1.0) + (a_lin - 1.0) * cos_w0 - two_sqrt_a_alpha,
+            )
+        } else if band_idx + 1 == EQ_BAND_FREQS.len() {
+            // High-shelf (S = 1.0)
+            let alpha = sin_w0 * FRAC_1_SQRT_2;
+            let two_sqrt_a_alpha = 2.0 * a_lin.sqrt() * alpha;
+            (
+                a_lin * ((a_lin + 1.0) + (a_lin - 1.0) * cos_w0 + two_sqrt_a_alpha),
+                -2.0 * a_lin * ((a_lin - 1.0) + (a_lin + 1.0) * cos_w0),
+                a_lin * ((a_lin + 1.0) + (a_lin - 1.0) * cos_w0 - two_sqrt_a_alpha),
+                (a_lin + 1.0) - (a_lin - 1.0) * cos_w0 + two_sqrt_a_alpha,
+                2.0 * ((a_lin - 1.0) - (a_lin + 1.0) * cos_w0),
+                (a_lin + 1.0) - (a_lin - 1.0) * cos_w0 - two_sqrt_a_alpha,
+            )
+        } else {
+            // Peaking EQ (Q = 1.41)
+            let q = 1.41f32;
+            let alpha = sin_w0 / (2.0 * q);
+            (
+                1.0 + alpha * a_lin,
+                -2.0 * cos_w0,
+                1.0 - alpha * a_lin,
+                1.0 + alpha / a_lin,
+                -2.0 * cos_w0,
+                1.0 - alpha / a_lin,
+            )
+        };
+
+        if a0.abs() < 1e-8 {
+            return Self::default();
+        }
+        Self {
+            active: true,
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+        }
+    }
+
+    #[inline]
+    fn process(&self, z: &mut [f32; 2], x: f32) -> f32 {
+        if !self.active {
+            return x;
+        }
+        let y = self.b0 * x + z[0];
+        z[0] = self.b1 * x - self.a1 * y + z[1];
+        z[1] = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+pub struct EqSource<S> {
+    inner: S,
+    params: Arc<EqDspParams>,
+    last_version: u64,
+    sample_rate: u32,
+    channels: usize,
+    channel_idx: usize,
+    enabled: bool,
+    coeffs: [EqBiquadCoeffs; 10],
+    states: Vec<[[f32; 2]; 10]>,
+}
+
+impl<S: Source<Item = f32>> EqSource<S> {
+    pub fn new(inner: S, params: Arc<EqDspParams>) -> Self {
+        let channels = (inner.channels().get() as usize).clamp(1, 8);
+        let sample_rate = inner.sample_rate().get().max(8000);
+        let mut me = Self {
+            inner,
+            params,
+            last_version: 0,
+            sample_rate,
+            channels,
+            channel_idx: 0,
+            enabled: false,
+            coeffs: [EqBiquadCoeffs::default(); 10],
+            states: vec![[[0.0; 2]; 10]; channels],
+        };
+        me.sync_coeffs(sample_rate, true);
+        me
+    }
+
+    fn sync_coeffs(&mut self, sr: u32, force: bool) {
+        let ver = self.params.version.load(Ordering::Relaxed);
+        if !force && ver == self.last_version && sr == self.sample_rate {
+            return;
+        }
+        let (snap_ver, cfg) = self.params.snapshot();
+        self.last_version = snap_ver;
+        self.sample_rate = sr;
+        self.enabled = cfg.enabled;
+        for i in 0..EQ_BAND_FREQS.len() {
+            self.coeffs[i] = EqBiquadCoeffs::design(i, EQ_BAND_FREQS[i], cfg.bands_db[i], sr);
+        }
+    }
+}
+
+impl<S: Source<Item = f32>> Iterator for EqSource<S> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let sample = self.inner.next()?;
+        let ch = self.channel_idx;
+        if ch == 0 {
+            let sr = self.inner.sample_rate().get().max(8000);
+            self.sync_coeffs(sr, false);
+        }
+        self.channel_idx = (ch + 1) % self.channels;
+        if !self.enabled {
+            return Some(sample);
+        }
+        let ch_states = &mut self.states[ch];
+        let mut x = sample;
+        for (band, coeffs) in self.coeffs.iter().enumerate() {
+            x = coeffs.process(&mut ch_states[band], x);
+        }
+        Some(x.clamp(-1.0, 1.0))
+    }
+}
+
+impl<S: Source<Item = f32>> Source for EqSource<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        for ch in &mut self.states {
+            for z in ch {
+                *z = [0.0, 0.0];
+            }
+        }
+        self.channel_idx = 0;
+        self.inner.try_seek(pos)
+    }
+}
+
 impl<S: Source<Item = f32>> Source for AudioLevelSource<S> {
     fn current_span_len(&self) -> Option<usize> {
         self.inner.current_span_len()
@@ -1008,6 +1236,7 @@ fn run_audio_worker(
     event_tx: UnboundedSender<AudioEvent>,
     level_bits: Arc<AtomicU32>,
     karaoke_params: Arc<KaraokeDspParams>,
+    eq_params: Arc<EqDspParams>,
 ) {
     let mut device_sink: Option<MixerDeviceSink> = None;
     let mut player: Option<Player> = None;
@@ -1166,6 +1395,7 @@ fn run_audio_worker(
                         &mut active,
                         &level_bits,
                         &karaoke_params,
+                        &eq_params,
                         &event_tx,
                     );
                 }
@@ -1206,6 +1436,7 @@ fn run_audio_worker(
                         &mut active,
                         &level_bits,
                         &karaoke_params,
+                        &eq_params,
                         &event_tx,
                     );
                 }
@@ -1237,6 +1468,7 @@ fn run_audio_worker(
                         &mut active,
                         &level_bits,
                         &karaoke_params,
+                        &eq_params,
                         &event_tx,
                     );
                 }
@@ -1270,6 +1502,7 @@ fn run_audio_worker(
                         &mut active,
                         &level_bits,
                         &karaoke_params,
+                        &eq_params,
                         &event_tx,
                     );
                 }
@@ -1611,6 +1844,7 @@ fn start_playback_from_result<R: Read + Seek + Send + Sync + 'static>(
     active: &mut Option<ActivePlayback>,
     level_bits: &Arc<AtomicU32>,
     karaoke_params: &Arc<KaraokeDspParams>,
+    eq_params: &Arc<EqDspParams>,
     event_tx: &UnboundedSender<AudioEvent>,
 ) {
     let should_crossfade = crossfade_enabled
@@ -1699,7 +1933,10 @@ fn start_playback_from_result<R: Read + Seek + Send + Sync + 'static>(
                 *fade_in = None;
             }
             new_player.append(AudioLevelSource::new(
-                KaraokeSource::new(source, karaoke_params.clone()),
+                EqSource::new(
+                    KaraokeSource::new(source, karaoke_params.clone()),
+                    eq_params.clone(),
+                ),
                 level_bits.clone(),
             ));
             if let Some(pos) = start_pos
@@ -2112,5 +2349,72 @@ mod tests {
         assert!(cache.contains("t6"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn equalizer_biquad_bypasses_when_disabled_and_boosts_target_band() {
+        let sr = 44_100u32;
+        let frames = 4096usize;
+        let make_stereo_sine = |freq: f32, amp: f32| -> Vec<f32> {
+            let mut buf = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let s = amp * (TAU * freq * i as f32 / sr as f32).sin();
+                buf.push(s);
+                buf.push(s);
+            }
+            buf
+        };
+        let rms = |xs: &[f32]| -> f32 {
+            (xs.iter().map(|v| v * v).sum::<f32>() / xs.len().max(1) as f32).sqrt()
+        };
+
+        let low = make_stereo_sine(64.0, 0.2);
+        let high = make_stereo_sine(4000.0, 0.2);
+
+        let disabled_params = Arc::new(EqDspParams::new(EqSettings {
+            enabled: false,
+            preset: crate::models::EqPreset::BassBoost,
+            bands_db: [12.0; 10],
+        }));
+        let out_bypassed: Vec<f32> = EqSource::new(
+            StereoTestSource {
+                samples: low.clone(),
+                idx: 0,
+                sample_rate: sr,
+            },
+            disabled_params,
+        )
+        .collect();
+        assert_eq!(out_bypassed, low);
+
+        let mut bands = [0.0f32; 10];
+        bands[1] = 12.0; // 64 Hz +12 dB
+        let boost_params = Arc::new(EqDspParams::new(EqSettings {
+            enabled: true,
+            preset: crate::models::EqPreset::Custom,
+            bands_db: bands,
+        }));
+        let out_low: Vec<f32> = EqSource::new(
+            StereoTestSource {
+                samples: low.clone(),
+                idx: 0,
+                sample_rate: sr,
+            },
+            boost_params.clone(),
+        )
+        .collect();
+        let out_high: Vec<f32> = EqSource::new(
+            StereoTestSource {
+                samples: high.clone(),
+                idx: 0,
+                sample_rate: sr,
+            },
+            boost_params,
+        )
+        .collect();
+
+        let skip = 2048;
+        assert!(rms(&out_low[skip..]) > rms(&low[skip..]) * 2.5);
+        assert!((rms(&out_high[skip..]) - rms(&high[skip..])).abs() < 0.02);
     }
 }
