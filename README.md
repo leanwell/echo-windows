@@ -1,6 +1,5 @@
 <div align="center">
-  <img src="assets/app-icon.png" width="116" alt="Echo app icon" />
-  <h1>Echo</h1>
+  <img src="assets/readme-logo.png" width="220" alt="Echo" />
   <p>
     <strong>A lightweight, native Windows YouTube Music desktop client built with Rust and GPUI.</strong>
   </p>
