@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/readme-logo.png" width="220" alt="Echo" />
+  <img src="assets/readme-logo.svg" width="320" alt="Echo" />
   <p>
     <strong>A lightweight, native Windows YouTube Music desktop client built with Rust and GPUI.</strong>
   </p>
