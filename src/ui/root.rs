@@ -9,14 +9,14 @@ use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context,
     Corners, Entity, FocusHandle, Focusable, FontWeight, Hsla, ImageSource, InteractiveElement,
     IntoElement, MouseButton, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage,
-    Resource, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, Subscription,
-    Task, Window, canvas, div, ease_out_quint, hsla, img, linear_color_stop, linear_gradient,
-    point, px, relative, rgba, svg,
+    Resource, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    StyledImage as _, Subscription, Task, Window, canvas, div, ease_out_quint, hsla, img,
+    linear_color_stop, linear_gradient, point, px, relative, rgba, svg,
 };
 
 use crate::actions::{
     CloseOverlay, FocusSearch, NextTrack, PrevTrack, SeekBackward, SeekForward, ToggleExpanded,
-    ToggleMute, TogglePlayPause, VolumeDown, VolumeUp,
+    ToggleGameMode, ToggleMute, TogglePlayPause, VolumeDown, VolumeUp,
 };
 use crate::models::{
     AmbientPalette, EQ_BAND_LABELS, EqPreset, EqSettings, ExpandedTab, KaraokeDspFallback,
@@ -30,6 +30,7 @@ use crate::ui::carousel::{
 };
 use crate::ui::dashboard::{DashboardScrollHandles, render_dashboard};
 use crate::ui::expanded::{ExpandedScrollHandles, render_expanded};
+use crate::ui::game_mode::{GameModeTab, render_game_mode};
 use crate::ui::motion::{self, MotionProfile};
 use crate::ui::playback_bar::{PlaybackBarState, render_playback_bar};
 use crate::ui::text_input::SearchInput;
@@ -90,6 +91,9 @@ pub struct EchoApp {
     pub dashboard_scrolls: DashboardScrollHandles,
     pub expanded_scrolls: ExpandedScrollHandles,
     pub playback_bar: PlaybackBarState,
+    pub game_mode_tab: GameModeTab,
+    pub game_mode_scroll: ScrollHandle,
+    pub game_mode_seeker_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub card_hover: CardHoverState,
     pub copied_error: Option<String>,
     pub error_details_open: bool,
@@ -434,6 +438,9 @@ impl EchoApp {
             dashboard_scrolls: DashboardScrollHandles::new(),
             expanded_scrolls,
             playback_bar: PlaybackBarState::new(cx.focus_handle().tab_stop(true)),
+            game_mode_tab: GameModeTab::Queue,
+            game_mode_scroll: ScrollHandle::new(),
+            game_mode_seeker_bounds: Rc::new(Cell::new(None)),
             card_hover: CardHoverState::default(),
             copied_error: None,
             error_details_open: false,
@@ -496,11 +503,274 @@ impl Focusable for EchoApp {
     }
 }
 
+impl EchoApp {
+    fn attach_workspace_actions(
+        &self,
+        root: Stateful<gpui::Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<gpui::Div> {
+        root.key_context("EchoWorkspace")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &TogglePlayPause, _, cx| {
+                this.state.update(cx, |s, cx| s.toggle_play_pause(cx));
+            }))
+            .on_action(cx.listener(|this, _: &NextTrack, _, cx| {
+                this.state.update(cx, |s, cx| s.next_track(cx));
+            }))
+            .on_action(cx.listener(|this, _: &PrevTrack, _, cx| {
+                this.state.update(cx, |s, cx| s.prev_track(cx));
+            }))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                if this.state.read(cx).game_mode {
+                    this.game_mode_tab = GameModeTab::Search;
+                    this.search_input.read(cx).focus(window);
+                    cx.notify();
+                    return;
+                }
+                this.live_search_dismissed = false;
+                this.active_menu = None;
+                this.state.update(cx, |s, cx| s.set_search_open(true, cx));
+                this.search_input.read(cx).focus(window);
+            }))
+            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                if this.state.read(cx).game_mode {
+                    if this.error_details_open {
+                        this.error_details_open = false;
+                        cx.notify();
+                        return;
+                    }
+                    this.focus_handle.focus(window);
+                    return;
+                }
+                if this.active_menu.is_some() {
+                    this.close_menu(cx);
+                    return;
+                }
+                if this.error_details_open {
+                    this.error_details_open = false;
+                    cx.notify();
+                    return;
+                }
+                if this.settings_open {
+                    this.set_settings_open(false, cx);
+                    return;
+                }
+                if this.playback_bar.volume_popover_open {
+                    this.toggle_volume_popover(cx);
+                    return;
+                }
+                let (search_open, in_expanded, in_fs) = {
+                    let s = this.state.read(cx);
+                    (
+                        s.search_open,
+                        matches!(s.route, Route::Expanded(_)),
+                        s.expanded_fullscreen,
+                    )
+                };
+                if search_open {
+                    this.live_search_dismissed = true;
+                    this.state.update(cx, |s, cx| s.set_search_open(false, cx));
+                    this.focus_handle.focus(window);
+                } else if in_expanded && in_fs {
+                    this.state
+                        .update(cx, |s, cx| s.toggle_expanded_fullscreen(cx));
+                } else if in_expanded {
+                    this.state.update(cx, |s, cx| s.toggle_expanded(cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleExpanded, _, cx| {
+                if !this.state.read(cx).game_mode {
+                    this.state.update(cx, |s, cx| s.toggle_expanded(cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleMute, _, cx| {
+                this.state.update(cx, |s, cx| s.toggle_mute(cx));
+            }))
+            .on_action(cx.listener(|this, _: &SeekForward, _, cx| {
+                this.state.update(cx, |s, cx| s.seek_relative(10, cx));
+            }))
+            .on_action(cx.listener(|this, _: &SeekBackward, _, cx| {
+                this.state.update(cx, |s, cx| s.seek_relative(-10, cx));
+            }))
+            .on_action(cx.listener(|this, _: &VolumeUp, _, cx| {
+                let in_game_mode = this.state.read(cx).game_mode;
+                this.state.update(cx, |s, cx| {
+                    let next = (s.volume + 0.05).min(1.0);
+                    s.set_volume(next, cx);
+                });
+                if !in_game_mode {
+                    this.trigger_volume_tip(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &VolumeDown, _, cx| {
+                let in_game_mode = this.state.read(cx).game_mode;
+                this.state.update(cx, |s, cx| {
+                    let next = (s.volume - 0.05).max(0.0);
+                    s.set_volume(next, cx);
+                });
+                if !in_game_mode {
+                    this.trigger_volume_tip(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleGameMode, window, cx| {
+                this.state.update(cx, |s, cx| s.toggle_game_mode(cx));
+                this.settings_open = false;
+                this.active_menu = None;
+                this.live_search_dismissed = true;
+                this.focus_handle.focus(window);
+                cx.notify();
+            }))
+    }
+}
+
 impl Render for EchoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let to_drop = self.state.update(cx, |s, _| s.drain_ready_atlas_drops());
         for img in to_drop {
             let _ = window.drop_image(img);
+        }
+        if self
+            .state
+            .update(cx, |s, _| s.take_pending_working_set_trim())
+        {
+            crate::services::power::trim_working_set();
+        }
+
+        if self.state.read(cx).game_mode {
+            self.marquee_task = None;
+            if self.last_os_fullscreen {
+                self.last_os_fullscreen = false;
+                set_fullscreen_keep_awake(false);
+                self.fullscreen_cursor_hidden = false;
+                self.fullscreen_cursor_seq = self.fullscreen_cursor_seq.wrapping_add(1);
+                self._fullscreen_cursor_task = None;
+                if window.is_fullscreen() {
+                    window.toggle_fullscreen();
+                }
+            }
+
+            let (scale, error_banner, has_current_track) = {
+                let s = self.state.read(cx);
+                (s.ui_scale, s.error_banner.clone(), s.current_track().is_some())
+            };
+            if (self.search_input.read(cx).ui_scale - scale).abs() > 0.001 {
+                self.search_input.update(cx, |input, _| {
+                    input.ui_scale = scale;
+                });
+            }
+            if error_banner != self.last_error_banner {
+                self.last_error_banner = error_banner.clone();
+                if error_banner.is_none() {
+                    self.error_details_open = false;
+                }
+            }
+
+            let view_handle = cx.entity().clone();
+            let game_mode_view = render_game_mode(
+                &self.state,
+                self.game_mode_tab,
+                &self.game_mode_scroll,
+                &self.game_mode_seeker_bounds,
+                &self.search_input,
+                move |tab, cx| {
+                    view_handle.update(cx, |this, cx| {
+                        this.game_mode_tab = tab;
+                        cx.notify();
+                    });
+                },
+                cx,
+            );
+
+            let root = self
+                .attach_workspace_actions(div().id("echo-game-mode-root"), cx)
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(rgba(0x000000FF))
+                .font_family(theme::FONT_FAMILY)
+                .text_color(rgba(0xFFFFFFFF))
+                .when_some(error_banner, |col, msg| {
+                    let summary = summarize_error(&msg);
+                    let st_retry = self.state.clone();
+                    let st_dismiss = self.state.clone();
+                    col.child(
+                        div()
+                            .w_full()
+                            .px(s(20.0, scale))
+                            .py(s(8.0, scale))
+                            .bg(rgba(0x14080AFF))
+                            .border_b_1()
+                            .border_color(rgba(0x55222AFF))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(s(10.0, scale))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(s(12.5, scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgba(0xFFFFFFFF))
+                                    .truncate()
+                                    .child(summary),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(s(6.0, scale))
+                                    .when(has_current_track, |row| {
+                                        row.child(
+                                            div()
+                                                .id("gm-retry-error")
+                                                .px(s(8.0, scale))
+                                                .py(s(4.0, scale))
+                                                .rounded(s(4.0, scale))
+                                                .bg(rgba(0x141414FF))
+                                                .border_1()
+                                                .border_color(rgba(0x242424FF))
+                                                .cursor_pointer()
+                                                .text_size(s(11.5, scale))
+                                                .text_color(rgba(0xFFFFFFFF))
+                                                .hover(|el| el.bg(rgba(0x1C1C1CFF)))
+                                                .on_click(move |_, _, cx| {
+                                                    st_retry.update(cx, |s, cx| {
+                                                        s.retry_current_track(cx);
+                                                    });
+                                                })
+                                                .child("Retry"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("gm-dismiss-error")
+                                            .px(s(8.0, scale))
+                                            .py(s(4.0, scale))
+                                            .rounded(s(4.0, scale))
+                                            .bg(rgba(0x141414FF))
+                                            .border_1()
+                                            .border_color(rgba(0x242424FF))
+                                            .cursor_pointer()
+                                            .text_size(s(11.5, scale))
+                                            .text_color(rgba(0x9A9A9AFF))
+                                            .hover(|el| el.bg(rgba(0x1C1C1CFF)))
+                                            .on_click(move |_, _, cx| {
+                                                st_dismiss.update(cx, |s, cx| {
+                                                    s.dismiss_error(cx);
+                                                });
+                                            })
+                                            .child("Dismiss"),
+                                    ),
+                            ),
+                    )
+                })
+                .child(div().flex_1().min_h_0().w_full().child(game_mode_view));
+
+            return root.into_any_element();
         }
 
         let (
@@ -1010,88 +1280,7 @@ impl Render for EchoApp {
             None
         };
 
-        div()
-            .id("echo-root")
-            .key_context("EchoWorkspace")
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &TogglePlayPause, _, cx| {
-                this.state.update(cx, |s, cx| s.toggle_play_pause(cx));
-            }))
-            .on_action(cx.listener(|this, _: &NextTrack, _, cx| {
-                this.state.update(cx, |s, cx| s.next_track(cx));
-            }))
-            .on_action(cx.listener(|this, _: &PrevTrack, _, cx| {
-                this.state.update(cx, |s, cx| s.prev_track(cx));
-            }))
-            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                this.live_search_dismissed = false;
-                this.active_menu = None;
-                this.state.update(cx, |s, cx| s.set_search_open(true, cx));
-                this.search_input.read(cx).focus(window);
-            }))
-            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
-                if this.active_menu.is_some() {
-                    this.close_menu(cx);
-                    return;
-                }
-                if this.error_details_open {
-                    this.error_details_open = false;
-                    cx.notify();
-                    return;
-                }
-                if this.settings_open {
-                    this.set_settings_open(false, cx);
-                    return;
-                }
-                if this.playback_bar.volume_popover_open {
-                    this.toggle_volume_popover(cx);
-                    return;
-                }
-                let (search_open, in_expanded, in_fs) = {
-                    let s = this.state.read(cx);
-                    (
-                        s.search_open,
-                        matches!(s.route, Route::Expanded(_)),
-                        s.expanded_fullscreen,
-                    )
-                };
-                if search_open {
-                    this.live_search_dismissed = true;
-                    this.state.update(cx, |s, cx| s.set_search_open(false, cx));
-                    this.focus_handle.focus(window);
-                } else if in_expanded && in_fs {
-                    this.state
-                        .update(cx, |s, cx| s.toggle_expanded_fullscreen(cx));
-                } else if in_expanded {
-                    this.state.update(cx, |s, cx| s.toggle_expanded(cx));
-                }
-            }))
-            .on_action(cx.listener(|this, _: &ToggleExpanded, _, cx| {
-                this.state.update(cx, |s, cx| s.toggle_expanded(cx));
-            }))
-            .on_action(cx.listener(|this, _: &ToggleMute, _, cx| {
-                this.state.update(cx, |s, cx| s.toggle_mute(cx));
-            }))
-            .on_action(cx.listener(|this, _: &SeekForward, _, cx| {
-                this.state.update(cx, |s, cx| s.seek_relative(10, cx));
-            }))
-            .on_action(cx.listener(|this, _: &SeekBackward, _, cx| {
-                this.state.update(cx, |s, cx| s.seek_relative(-10, cx));
-            }))
-            .on_action(cx.listener(|this, _: &VolumeUp, _, cx| {
-                this.state.update(cx, |s, cx| {
-                    let next = (s.volume + 0.05).min(1.0);
-                    s.set_volume(next, cx);
-                });
-                this.trigger_volume_tip(cx);
-            }))
-            .on_action(cx.listener(|this, _: &VolumeDown, _, cx| {
-                this.state.update(cx, |s, cx| {
-                    let next = (s.volume - 0.05).max(0.0);
-                    s.set_volume(next, cx);
-                });
-                this.trigger_volume_tip(cx);
-            }))
+        self.attach_workspace_actions(div().id("echo-root"), cx)
             .size_full()
             .relative()
             .flex()
@@ -1389,6 +1578,7 @@ impl Render for EchoApp {
                 motion::schedule_if_active(window);
                 el
             })
+            .into_any_element()
     }
 }
 
@@ -3352,6 +3542,7 @@ fn render_settings_modal(
         cover_image,
         audio_level,
         beat_pulse,
+        game_mode,
     ) = {
         let s = state_entity.read(cx);
         let cur = s.current_track().cloned();
@@ -3378,6 +3569,7 @@ fn render_settings_modal(
             img,
             s.audio_level,
             s.beat_pulse,
+            s.game_mode,
         )
     };
 
@@ -3400,6 +3592,30 @@ fn render_settings_modal(
             .flex()
             .flex_col()
             .gap(s(12.0, scale))
+            .child(settings_toggle_row(
+                "game-mode-toggle",
+                "Game Mode (Ctrl+Shift+G)",
+                "Strips shaders, artwork, lyrics, and stems to core music playback for maximum gaming performance.",
+                game_mode,
+                scale,
+                {
+                    let st = state_entity.clone();
+                    let vh = view_handle.clone();
+                    move |cx| {
+                        let mut enabled_now = false;
+                        st.update(cx, |s, cx| {
+                            s.toggle_game_mode(cx);
+                            enabled_now = s.game_mode;
+                        });
+                        if enabled_now {
+                            vh.update(cx, |this, cx| {
+                                this.settings_open = false;
+                                cx.notify();
+                            });
+                        }
+                    }
+                },
+            ))
             .child(settings_toggle_row(
                 "shader-audio-reactive",
                 "Audio reactive",

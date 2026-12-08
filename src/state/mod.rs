@@ -404,6 +404,7 @@ pub struct EchoState {
     pub crossfade_enabled: bool,
     pub crossfade_intensity: f32,
     pub expanded_fullscreen: bool,
+    pub game_mode: bool,
     pub error_banner: Option<String>,
     pub toast_message: Option<String>,
 
@@ -431,11 +432,13 @@ pub struct EchoState {
     pub temp_storage_stats: TempStorageStats,
     native_hwnd: isize,
     pending_atlas_drops: Vec<Arc<RenderImage>>,
+    pending_working_set_trim: bool,
     pub image_version: u64,
     pub track_transition_dir: i8,
     pub track_transition_seq: u64,
 
     last_progress_instant: Option<Instant>,
+    last_game_mode_progress_notify: Option<Instant>,
     active_playback_seq: u64,
     active_playback_seq_atomic: Arc<AtomicU64>,
     active_track_tasks: Vec<tokio::task::AbortHandle>,
@@ -587,6 +590,12 @@ impl EchoState {
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(0.50)
             .clamp(0.10, 1.00);
+        let game_mode = services
+            .store
+            .get_setting("game_mode")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "1");
         let mut search_history = services
             .store
             .get_setting("search_history")
@@ -612,7 +621,7 @@ impl EchoState {
         });
         services.audio.set_karaoke(karaoke_settings);
 
-        let initial_karaoke_status = if karaoke_settings.enabled {
+        let initial_karaoke_status = if !game_mode && karaoke_settings.enabled {
             match karaoke_settings.method {
                 KaraokeMethod::HardPhaseCancel | KaraokeMethod::SpectralCenter => {
                     KaraokeRuntimeStatus::DspActive(karaoke_settings.method)
@@ -674,6 +683,7 @@ impl EchoState {
             crossfade_enabled,
             crossfade_intensity,
             expanded_fullscreen: false,
+            game_mode,
             error_banner: None,
             toast_message: None,
             lyrics: LoadState::Idle,
@@ -700,10 +710,12 @@ impl EchoState {
             temp_storage_stats: TempStorageStats::default(),
             native_hwnd: 0,
             pending_atlas_drops: Vec::new(),
+            pending_working_set_trim: false,
             image_version: 0,
             track_transition_dir: 0,
             track_transition_seq: 0,
             last_progress_instant: None,
+            last_game_mode_progress_notify: None,
             active_playback_seq: 0,
             active_playback_seq_atomic: Arc::new(AtomicU64::new(0)),
             active_track_tasks: Vec::new(),
@@ -738,10 +750,12 @@ impl EchoState {
         };
 
         state.start_event_pumps(audio_rx, smtc_rx, cx);
-        state.load_frosted_backdrop(cx);
-        state.prefetch_saved_images(cx);
-        state.load_home(cx);
-        state.load_discover(cx);
+        if !state.game_mode {
+            state.load_frosted_backdrop(cx);
+            state.prefetch_saved_images(cx);
+            state.load_home(cx);
+            state.load_discover(cx);
+        }
         state
     }
 
@@ -780,6 +794,9 @@ impl EchoState {
     }
 
     fn load_frosted_backdrop(&self, cx: &mut Context<Self>) {
+        if self.game_mode {
+            return;
+        }
         let rt = self.services.runtime.clone();
         self.spawn_tokio(
             rt,
@@ -827,6 +844,113 @@ impl EchoState {
         }
         self.pending_atlas_drops = keep;
         ready
+    }
+
+    pub fn take_pending_working_set_trim(&mut self) -> bool {
+        if self.pending_working_set_trim && self.pending_atlas_drops.is_empty() {
+            self.pending_working_set_trim = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_game_mode(&mut self, cx: &mut Context<Self>) {
+        self.set_game_mode(!self.game_mode, cx);
+    }
+
+    pub fn set_game_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.game_mode == enabled {
+            return;
+        }
+        self.game_mode = enabled;
+        let _ = self
+            .services
+            .store
+            .set_setting("game_mode", if enabled { "1" } else { "0" });
+
+        if enabled {
+            self.lyrics_seq = self.lyrics_seq.wrapping_add(1);
+            self.karaoke_seq = self.karaoke_seq.wrapping_add(1);
+            self.motion_seq = self.motion_seq.wrapping_add(1);
+            self.shader_rebuild_seq = self.shader_rebuild_seq.wrapping_add(1);
+
+            if let Some(cancel) = self.karaoke_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            if let Some(cancel) = self.motion_decode_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            self._shader_rebuild_task = None;
+            self._prev_cover_clear_task = None;
+            self._motion_lookup_task = None;
+            self._motion_teardown_task = None;
+            self.motion_tick_task = None;
+            self.ambient_task = None;
+            self.lyrics_tick_task = None;
+            self.lyrics_tick_interval_ms = 0;
+            self._ort_idle_unload_task = None;
+
+            self.active_karaoke_override_track = None;
+            self.services.audio.set_karaoke_dsp_bypass(false);
+            self.services.stem_separator.unload_session();
+            self.karaoke_status = KaraokeRuntimeStatus::Off;
+
+            self.teardown_motion_art();
+
+            for img in [
+                self.active_cover_hi.take(),
+                self.active_cover_blurred_frames.take(),
+                self.prev_cover_blurred_frames.take(),
+                self.frosted_backdrop.take(),
+            ]
+            .into_iter()
+            .flatten()
+            .chain(self.services.images.clear_memory())
+            {
+                self.queue_atlas_drop(img);
+            }
+
+            self.active_cover_source = None;
+            self.active_smtc_cover_path = None;
+            self.active_cover_luminance = 0.0;
+            self.beat_pulse = 0.0;
+            self.audio_level = 0.0;
+            self.lyrics = LoadState::Idle;
+            self.lyrics_lookup_attempts.clear();
+            self.expanded_fullscreen = false;
+            self.last_game_mode_progress_notify = None;
+            self.pending_working_set_trim = true;
+            cx.notify();
+        } else {
+            self.pending_working_set_trim = false;
+            self.last_game_mode_progress_notify = None;
+            if self.frosted_backdrop.is_none() {
+                self.load_frosted_backdrop(cx);
+            }
+            self.prefetch_saved_images(cx);
+            if matches!(self.home_picks, LoadState::Idle) {
+                self.load_home(cx);
+            }
+            if matches!(self.discover_latest, LoadState::Idle) {
+                self.load_discover(cx);
+            }
+            if let Some(track) = self.current_track().cloned() {
+                if let Some(thumb) = track.thumbnail_url.as_deref() {
+                    self.ensure_image(thumb, 128, cx);
+                    self.load_active_cover_and_palette(thumb, self.active_playback_seq, cx);
+                }
+                self.fetch_lyrics_for_track(&track, false, cx);
+                self.sync_ambient_timer(cx);
+                self.sync_motion_art(cx);
+                self.sync_lyrics_timer(cx);
+                self.prefetch_queue_images(cx);
+                if self.karaoke_settings.enabled {
+                    self.sync_karaoke_pipeline(cx);
+                }
+            }
+            cx.notify();
+        }
     }
 
     fn start_event_pumps(
@@ -904,12 +1028,22 @@ impl EchoState {
                 duration_ms,
             } => {
                 if self.current_track_id() == Some(track_id.as_str()) {
+                    let now = Instant::now();
                     self.position_ms = position_ms;
                     if duration_ms > 0 {
                         self.duration_ms = duration_ms;
                     }
-                    self.last_progress_instant = Some(Instant::now());
-                    cx.notify();
+                    self.last_progress_instant = Some(now);
+                    if !self.game_mode {
+                        cx.notify();
+                    } else if should_notify_game_mode_progress(
+                        self.window_minimized,
+                        self.last_game_mode_progress_notify,
+                        now,
+                    ) {
+                        self.last_game_mode_progress_notify = Some(now);
+                        cx.notify();
+                    }
                 }
             }
             AudioEvent::CrossfadeNext { track_id } => {
@@ -1041,6 +1175,14 @@ impl EchoState {
             self.sync_ambient_timer(cx);
             self.sync_motion_art(cx);
             self.sync_lyrics_timer(cx);
+            if self.game_mode {
+                if minimized {
+                    crate::services::power::trim_working_set();
+                } else {
+                    self.last_game_mode_progress_notify = None;
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -2529,6 +2671,19 @@ impl EchoState {
     }
 
     fn sync_karaoke_pipeline(&mut self, cx: &mut Context<Self>) {
+        if self.game_mode {
+            self.karaoke_seq = self.karaoke_seq.wrapping_add(1);
+            if let Some(cancel) = self.karaoke_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            self.ort_idle_seq = self.ort_idle_seq.wrapping_add(1);
+            self._ort_idle_unload_task = None;
+            self.services.stem_separator.unload_session();
+            self.services.audio.set_karaoke_dsp_bypass(false);
+            self.active_karaoke_override_track = None;
+            self.karaoke_status = KaraokeRuntimeStatus::Off;
+            return;
+        }
         self.karaoke_seq = self.karaoke_seq.wrapping_add(1);
         if let Some(cancel) = self.karaoke_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
@@ -3113,6 +3268,7 @@ impl EchoState {
             eq_settings: self.eq_settings,
             crossfade_enabled: self.crossfade_enabled,
             crossfade_intensity: self.crossfade_intensity,
+            game_mode: self.game_mode,
         };
         serde_json::to_string_pretty(&payload).unwrap_or_default()
     }
@@ -3147,6 +3303,9 @@ impl EchoState {
             intensity: self.crossfade_intensity,
         });
         self.services.audio.set_karaoke(self.karaoke_settings);
+        if self.game_mode != parsed.game_mode {
+            self.set_game_mode(parsed.game_mode, cx);
+        }
         self.sync_karaoke_pipeline(cx);
         if let Ok(json) = serde_json::to_string(&self.lyrics_settings) {
             let _ = self.services.store.set_setting("lyrics_settings", &json);
@@ -3178,7 +3337,7 @@ impl EchoState {
     }
 
     fn schedule_shader_rebuild(&mut self, cx: &mut Context<Self>) {
-        if !self.shader_settings.enabled {
+        if self.game_mode || !self.shader_settings.enabled {
             return;
         }
         let Some(source) = self.active_cover_source.clone() else {
@@ -3571,7 +3730,8 @@ impl EchoState {
     }
 
     pub fn ensure_image(&self, url: &str, max_dim: u32, cx: &mut Context<Self>) {
-        if self.services.images.get_cached(url).is_some()
+        if self.game_mode
+            || self.services.images.get_cached(url).is_some()
             || !self.services.images.mark_inflight(url)
         {
             return;
@@ -3831,11 +3991,12 @@ impl EchoState {
         if len == 0 {
             return;
         }
-        let mut target_ids: Vec<String> = Vec::with_capacity(3);
+        let max_prefetch = if self.game_mode { 2 } else { 3 };
+        let mut target_ids: Vec<String> = Vec::with_capacity(max_prefetch);
         let steps = if self.repeat_mode == RepeatMode::All {
-            len.min(3)
+            len.min(max_prefetch)
         } else {
-            (len - cur_idx).min(3)
+            (len - cur_idx).min(max_prefetch)
         };
         for offset in 0..steps {
             let idx = (cur_idx + offset) % len;
@@ -3940,6 +4101,9 @@ impl EchoState {
     }
 
     fn load_active_cover_and_palette(&mut self, url: &str, seq: u64, cx: &mut Context<Self>) {
+        if self.game_mode {
+            return;
+        }
         let images = self.services.images.clone();
         let rt = self.services.runtime.clone();
         let url_owned = url.to_string();
@@ -4014,6 +4178,9 @@ impl EchoState {
     }
 
     fn fetch_lyrics_for_track(&mut self, track: &Track, force: bool, cx: &mut Context<Self>) {
+        if self.game_mode {
+            return;
+        }
         self.lyrics_lookup_attempts.clear();
         self.fetch_lyrics_for_track_with_options(
             track,
@@ -4031,6 +4198,9 @@ impl EchoState {
         options: LyricsFetchOptions,
         cx: &mut Context<Self>,
     ) {
+        if self.game_mode {
+            return;
+        }
         self.lyrics_seq = self.lyrics_seq.wrapping_add(1);
         let seq = self.lyrics_seq;
         let is_targeted = options.target_source.is_some();
@@ -4190,7 +4360,7 @@ impl EchoState {
     }
 
     fn sync_motion_art(&mut self, cx: &mut Context<Self>) {
-        if !self.shader_settings.animated_cover_art {
+        if self.game_mode || !self.shader_settings.animated_cover_art {
             self.teardown_motion_art();
             return;
         }
@@ -4321,7 +4491,8 @@ impl EchoState {
             &self.lyrics,
             LoadState::Loaded(data) if data.sync_kind == SyncKind::RichWord
         );
-        lyrics_timer_interval_ms(
+        lyrics_timer_interval_ms_in_mode(
+            self.game_mode,
             self.is_playing,
             window_visible,
             on_lyrics_tab,
@@ -4332,6 +4503,11 @@ impl EchoState {
     }
 
     fn sync_lyrics_timer(&mut self, cx: &mut Context<Self>) {
+        if self.game_mode {
+            self.lyrics_tick_task = None;
+            self.lyrics_tick_interval_ms = 0;
+            return;
+        }
         let Some(desired_ms) = self.desired_lyrics_timer_ms() else {
             self.lyrics_tick_task = None;
             self.lyrics_tick_interval_ms = 0;
@@ -4369,7 +4545,8 @@ impl EchoState {
     fn should_run_ambient(&self) -> bool {
         let window_visible =
             !self.window_minimized && is_hwnd_visible_and_not_minimized(self.native_hwnd);
-        should_run_ambient_timer(
+        should_run_ambient_timer_in_mode(
+            self.game_mode,
             self.shader_settings.enabled,
             self.active_cover_blurred_frames.is_some(),
             matches!(self.route, Route::Expanded(_)),
@@ -4567,6 +4744,9 @@ impl EchoState {
     }
 
     fn prefetch_saved_images(&self, cx: &mut Context<Self>) {
+        if self.game_mode {
+            return;
+        }
         for pl in &self.custom_playlists {
             if let Some(url) = pl.to_album_item().thumbnail_url {
                 self.ensure_image(&url, 320, cx);
@@ -4676,6 +4856,9 @@ impl EchoState {
     }
 
     fn prefetch_queue_images(&self, cx: &mut Context<Self>) {
+        if self.game_mode {
+            return;
+        }
         let len = self.queue.tracks.len();
         if len == 0 {
             return;
@@ -4756,6 +4939,75 @@ pub fn select_release_asset_url(assets: &[(String, String)], portable: bool) -> 
     } else {
         find_ext(&[".exe", ".msi"]).or_else(|| find_ext(&[".zip"]))
     }
+}
+
+pub fn should_notify_game_mode_progress(
+    window_minimized: bool,
+    last_notify: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if window_minimized {
+        return false;
+    }
+    match last_notify {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev) >= Duration::from_secs(1),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn should_run_ambient_timer_in_mode(
+    game_mode: bool,
+    shader_enabled: bool,
+    has_blurred_frames: bool,
+    in_expanded: bool,
+    show_on_browse_pages: bool,
+    window_visible: bool,
+    window_focused: bool,
+    pause_when_inactive: bool,
+    is_playing: bool,
+    beat_pulse: f32,
+    animation_speed: f32,
+    audio_reactive: bool,
+) -> bool {
+    if game_mode {
+        return false;
+    }
+    should_run_ambient_timer(
+        shader_enabled,
+        has_blurred_frames,
+        in_expanded,
+        show_on_browse_pages,
+        window_visible,
+        window_focused,
+        pause_when_inactive,
+        is_playing,
+        beat_pulse,
+        animation_speed,
+        audio_reactive,
+    )
+}
+
+pub fn lyrics_timer_interval_ms_in_mode(
+    game_mode: bool,
+    is_playing: bool,
+    window_visible: bool,
+    on_lyrics_tab: bool,
+    ambient_active: bool,
+    is_rich_word: bool,
+    word_sync_enabled: bool,
+) -> Option<u64> {
+    if game_mode {
+        return None;
+    }
+    lyrics_timer_interval_ms(
+        is_playing,
+        window_visible,
+        on_lyrics_tab,
+        ambient_active,
+        is_rich_word,
+        word_sync_enabled,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5086,6 +5338,46 @@ mod tests {
         );
         assert_eq!(
             lyrics_timer_interval_ms(true, true, true, true, true, true),
+            None
+        );
+    }
+
+    #[test]
+    fn should_notify_game_mode_progress_throttles_and_respects_minimized() {
+        let t0 = Instant::now();
+        assert!(!should_notify_game_mode_progress(true, None, t0));
+        assert!(should_notify_game_mode_progress(false, None, t0));
+        assert!(!should_notify_game_mode_progress(
+            false,
+            Some(t0),
+            t0 + Duration::from_millis(999)
+        ));
+        assert!(should_notify_game_mode_progress(
+            false,
+            Some(t0),
+            t0 + Duration::from_millis(1000)
+        ));
+        assert!(!should_notify_game_mode_progress(
+            true,
+            Some(t0),
+            t0 + Duration::from_secs(5)
+        ));
+    }
+
+    #[test]
+    fn game_mode_gates_ambient_and_lyrics_timers() {
+        assert!(should_run_ambient_timer_in_mode(
+            false, true, true, true, false, true, true, true, true, 0.0, 1.0, true
+        ));
+        assert!(!should_run_ambient_timer_in_mode(
+            true, true, true, true, false, true, true, true, true, 0.0, 1.0, true
+        ));
+        assert_eq!(
+            lyrics_timer_interval_ms_in_mode(false, true, true, true, false, true, true),
+            Some(50)
+        );
+        assert_eq!(
+            lyrics_timer_interval_ms_in_mode(true, true, true, true, false, true, true),
             None
         );
     }

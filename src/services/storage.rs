@@ -454,6 +454,14 @@ impl ImageMemoryStore {
     fn take_evicted(&mut self) -> Vec<Arc<RenderImage>> {
         std::mem::take(&mut self.evicted)
     }
+
+    fn clear(&mut self) -> Vec<Arc<RenderImage>> {
+        while let Some((_, (img, _))) = self.cache.pop_lru() {
+            self.evicted.push(img);
+        }
+        self.current_bytes = 0;
+        std::mem::take(&mut self.evicted)
+    }
 }
 
 pub struct ImageCache {
@@ -495,6 +503,12 @@ impl ImageCache {
 
     pub fn take_evicted(&self) -> Vec<Arc<RenderImage>> {
         self.memory.lock().take_evicted()
+    }
+
+    pub fn clear_memory(&self) -> Vec<Arc<RenderImage>> {
+        let evicted = self.memory.lock().clear();
+        self.inflight.lock().clear();
+        evicted
     }
 
     pub fn mark_inflight(&self, url: &str) -> bool {
@@ -1211,6 +1225,29 @@ mod tests {
         let evicted2 = store.take_evicted();
         assert_eq!(evicted2.len(), 1);
         assert!(Arc::ptr_eq(&evicted2[0], &img2));
+    }
+
+    #[test]
+    fn image_memory_store_clear_evicts_all_and_resets_bytes() {
+        let mut store = ImageMemoryStore::new(4096);
+        let mk_img = |w: u32, h: u32| -> Arc<RenderImage> {
+            let rgba = RgbaImage::from_pixel(w, h, Rgba([40, 50, 60, 255]));
+            Arc::new(RenderImage::new(vec![rgba_image_to_frame(rgba)]))
+        };
+        let img1 = mk_img(16, 16);
+        let img2 = mk_img(16, 16);
+        store.put("k1".to_string(), img1.clone());
+        store.put("k2".to_string(), img2.clone());
+        assert_eq!(store.current_bytes, 2048);
+
+        let cleared = store.clear();
+        assert_eq!(store.current_bytes, 0);
+        assert!(store.get("k1").is_none());
+        assert!(store.get("k2").is_none());
+        assert!(store.take_evicted().is_empty());
+        assert_eq!(cleared.len(), 2);
+        assert!(cleared.iter().any(|img| Arc::ptr_eq(img, &img1)));
+        assert!(cleared.iter().any(|img| Arc::ptr_eq(img, &img2)));
     }
 
     #[test]

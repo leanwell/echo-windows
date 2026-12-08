@@ -1,3 +1,12 @@
+/// Trims the current process working set on Windows to release unused physical pages.
+pub fn trim_working_set() {
+    #[cfg(windows)]
+    unsafe {
+        let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+        windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet(process);
+    }
+}
+
 /// Keeps Windows audio playback alive during Modern Standby / sleep without forcing the display on.
 pub struct PlaybackPowerGuard {
     active: bool,

@@ -14,6 +14,7 @@ actions!(
         SeekBackward,
         VolumeUp,
         VolumeDown,
+        ToggleGameMode,
     ]
 );
 
@@ -22,6 +23,7 @@ pub fn register_keybindings(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("space", TogglePlayPause, playback_ctx),
         KeyBinding::new("ctrl-f", FocusSearch, Some("EchoWorkspace")),
+        KeyBinding::new("ctrl-shift-g", ToggleGameMode, Some("EchoWorkspace")),
         KeyBinding::new("escape", CloseOverlay, None),
         KeyBinding::new("right", SeekForward, playback_ctx),
         KeyBinding::new("left", SeekBackward, playback_ctx),

@@ -768,6 +768,8 @@ pub struct EchoPreferencesExport {
     pub eq_settings: EqSettings,
     pub crossfade_enabled: bool,
     pub crossfade_intensity: f32,
+    #[serde(default)]
+    pub game_mode: bool,
 }
 
 impl Default for EchoPreferencesExport {
@@ -781,6 +783,7 @@ impl Default for EchoPreferencesExport {
             eq_settings: EqSettings::default(),
             crossfade_enabled: false,
             crossfade_intensity: 0.50,
+            game_mode: false,
         }
     }
 }
