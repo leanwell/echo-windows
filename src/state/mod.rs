@@ -405,6 +405,7 @@ pub struct EchoState {
     pub crossfade_intensity: f32,
     pub expanded_fullscreen: bool,
     pub game_mode: bool,
+    pub show_time_remaining: bool,
     pub error_banner: Option<String>,
     pub toast_message: Option<String>,
 
@@ -684,6 +685,7 @@ impl EchoState {
             crossfade_intensity,
             expanded_fullscreen: false,
             game_mode,
+            show_time_remaining: false,
             error_banner: None,
             toast_message: None,
             lyrics: LoadState::Idle,
@@ -1301,6 +1303,11 @@ impl EchoState {
                 }
             });
         }));
+        cx.notify();
+    }
+
+    pub fn toggle_time_remaining(&mut self, cx: &mut Context<Self>) {
+        self.show_time_remaining = !self.show_time_remaining;
         cx.notify();
     }
 

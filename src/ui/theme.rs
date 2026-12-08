@@ -415,6 +415,65 @@ pub fn palette_hsla(palette: AmbientPalette) -> (Hsla, Hsla) {
     (hsla(p[0], p[1], p[2], 1.0), hsla(s[0], s[1], s[2], 1.0))
 }
 
+/// Picks a high-contrast timestamp foreground color once per track from cached cover luminance.
+/// Darkens on bright/white shader backdrops and stays light on dark or shader-free backgrounds.
+pub fn adaptive_timestamp_color(cover_luminance: f32, shader_bg_active: bool) -> Rgba {
+    if shader_bg_active && cover_luminance >= 0.45 {
+        rgba(0x12101AE0)
+    } else {
+        rgba(0xE8EAF6DC)
+    }
+}
+
+pub fn format_time_display(pos_ms: u64, dur_ms: u64, show_remaining: bool) -> String {
+    if show_remaining {
+        format!("-{}", crate::models::format_millis(dur_ms.saturating_sub(pos_ms)))
+    } else {
+        crate::models::format_millis(pos_ms)
+    }
+}
+
+/// Renders timestamp text with fixed per-character horizontal slots so changing digits
+/// (e.g. `2` vs `3` vs `1`) never shift surrounding layout or jitter horizontally.
+pub fn render_locked_time_text(text: &str, font_size: f32, scale: f32, color: Rgba) -> Div {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .text_size(s(font_size, scale))
+        .text_color(color);
+
+    for ch in text.chars() {
+        let cell = match ch {
+            '0'..='9' => div()
+                .w(s(font_size * 0.62, scale))
+                .flex()
+                .justify_center()
+                .child(ch.to_string()),
+            ':' => div()
+                .w(s(font_size * 0.34, scale))
+                .flex()
+                .justify_center()
+                .child(":"),
+            '-' => div()
+                .w(s(font_size * 0.48, scale))
+                .flex()
+                .justify_center()
+                .child("-"),
+            '/' => div()
+                .w(s(font_size * 0.52, scale))
+                .flex()
+                .justify_center()
+                .child("/"),
+            ' ' => div().w(s(font_size * 0.30, scale)),
+            other => div().child(other.to_string()),
+        };
+        row = row.child(cell);
+    }
+
+    row
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,5 +491,23 @@ mod tests {
         assert_eq!(so(-4.0, 0.78), px(-3.0));
         assert_eq!(so(-2.5, 0.78), px(-2.0));
         assert_eq!(so(0.0, 0.78), px(0.0));
+    }
+
+    #[test]
+    fn adaptive_timestamp_color_adapts_to_bright_shader_backdrops() {
+        let dark_text = rgba(0x12101AE0);
+        let light_text = rgba(0xE8EAF6DC);
+
+        assert_eq!(adaptive_timestamp_color(0.75, true), dark_text);
+        assert_eq!(adaptive_timestamp_color(0.45, true), dark_text);
+        assert_eq!(adaptive_timestamp_color(0.20, true), light_text);
+        assert_eq!(adaptive_timestamp_color(0.85, false), light_text);
+    }
+
+    #[test]
+    fn format_time_display_switches_elapsed_and_remaining() {
+        assert_eq!(format_time_display(126_000, 238_000, false), "02:06");
+        assert_eq!(format_time_display(126_000, 238_000, true), "-01:52");
+        assert_eq!(format_time_display(250_000, 238_000, true), "-00:00");
     }
 }

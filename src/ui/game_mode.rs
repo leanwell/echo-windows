@@ -5,13 +5,15 @@ use std::time::Duration;
 use gpui::{
     AnyElement, App, Bounds, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Pixels, Rgba, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    canvas, div, px, relative, rgba,
+    canvas, div, relative, rgba,
 };
 
 use crate::models::{LoadState, RepeatMode, format_duration, format_millis};
 use crate::state::EchoState;
 use crate::ui::text_input::SearchInput;
-use crate::ui::theme::{FONT_FAMILY, s};
+use crate::ui::theme::{
+    DEFAULT_SEEKBAR_COLOR, FONT_FAMILY, format_time_display, render_locked_time_text, s,
+};
 
 const BG_BLACK: u32 = 0x000000FF;
 const SURFACE_PRIMARY: u32 = 0x0D0D0DFF;
@@ -20,7 +22,8 @@ const SURFACE_HOVER: u32 = 0x1C1C1CFF;
 const BORDER_SUBTLE: u32 = 0x242424FF;
 const TEXT_PRIMARY: u32 = 0xFFFFFFFF;
 const TEXT_SECONDARY: u32 = 0x9A9A9AFF;
-const ACCENT_GREEN: u32 = 0x1DB954FF;
+const ACCENT_PURPLE: u32 = DEFAULT_SEEKBAR_COLOR;
+const ACCENT_PURPLE_HOVER: u32 = 0x9177FFFF;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum GameModeTab {
@@ -49,26 +52,24 @@ fn flat_button(
     on_click: impl Fn(&mut App) + 'static,
 ) -> AnyElement {
     let bg = if prominent {
-        c(ACCENT_GREEN)
+        c(ACCENT_PURPLE)
     } else if active {
         c(SURFACE_ELEVATED)
     } else {
         c(SURFACE_PRIMARY)
     };
     let border = if prominent || active {
-        c(ACCENT_GREEN)
+        c(ACCENT_PURPLE)
     } else {
         c(BORDER_SUBTLE)
     };
-    let text_col = if prominent {
-        c(BG_BLACK)
-    } else if active {
+    let text_col = if prominent || active {
         c(TEXT_PRIMARY)
     } else {
         c(TEXT_SECONDARY)
     };
     let hover_bg = if prominent {
-        c(0x25D366FF)
+        c(ACCENT_PURPLE_HOVER)
     } else {
         c(SURFACE_HOVER)
     };
@@ -119,6 +120,7 @@ pub fn render_game_mode(
     let volume = state.volume;
     let pos_ms = state.effective_position_ms();
     let dur_ms = state.duration_ms.max(1);
+    let show_time_remaining = state.show_time_remaining;
     let progress = if current.is_some() {
         (pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0)
     } else {
@@ -171,17 +173,11 @@ pub fn render_game_mode(
                         .rounded(s(999.0, scale))
                         .bg(c(SURFACE_ELEVATED))
                         .border_1()
-                        .border_color(c(ACCENT_GREEN))
+                        .border_color(c(ACCENT_PURPLE))
                         .text_size(s(10.5, scale))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(c(ACCENT_GREEN))
+                        .text_color(c(ACCENT_PURPLE))
                         .child("GAME MODE"),
-                )
-                .child(
-                    div()
-                        .text_size(s(12.0, scale))
-                        .text_color(c(TEXT_SECONDARY))
-                        .child("Audio-only"),
                 ),
         )
         .child(
@@ -253,62 +249,54 @@ pub fn render_game_mode(
         .child(
             div()
                 .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(s(16.0, scale))
+                .flex_col()
+                .gap(s(3.0, scale))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(s(3.0, scale))
+                        .text_size(s(16.0, scale))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if has_track {
+                            c(TEXT_PRIMARY)
+                        } else {
+                            c(TEXT_SECONDARY)
+                        })
+                        .truncate()
                         .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .truncate()
-                                .text_size(s(16.0, scale))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(if has_track {
-                                    c(TEXT_PRIMARY)
-                                } else {
-                                    c(TEXT_SECONDARY)
-                                })
-                                .child(
-                                    current
-                                        .as_ref()
-                                        .map(|t| t.title.clone())
-                                        .unwrap_or_else(|| "No track playing".to_string()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .truncate()
-                                .text_size(s(12.5, scale))
-                                .text_color(c(TEXT_SECONDARY))
-                                .child(match &current {
-                                    Some(t) => match &t.album {
-                                        Some(album) if !album.trim().is_empty() => {
-                                            format!("{} · {}", t.artist, album)
-                                        }
-                                        _ => t.artist.clone(),
-                                    },
-                                    None => "Select a song from Queue, Search, or Saved".to_string(),
-                                }),
+                            current
+                                .as_ref()
+                                .map(|t| t.title.clone())
+                                .unwrap_or_else(|| "No track playing".to_string()),
                         ),
                 )
                 .child(
                     div()
-                        .flex_none()
+                        .text_size(s(12.5, scale))
+                        .text_color(c(TEXT_SECONDARY))
+                        .truncate()
+                        .child(match &current {
+                            Some(t) => match &t.album {
+                                Some(album) if !album.trim().is_empty() => {
+                                    format!("{} · {}", t.artist, album)
+                                }
+                                _ => t.artist.clone(),
+                            },
+                            None => "Select a song from Queue, Search, or Saved".to_string(),
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(s(12.0, scale))
+                .child(
+                    div()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -356,8 +344,14 @@ pub fn render_game_mode(
                                     st.update(cx, |s, cx| s.cycle_repeat(cx));
                                 },
                             )
-                        })
-                        .child(div().w(px(1.0)).h(s(18.0, scale)).bg(c(BORDER_SUBTLE)))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(s(6.0, scale))
                         .child({
                             let st = state_entity.clone();
                             flat_button(
@@ -411,22 +405,34 @@ pub fn render_game_mode(
                 .flex_row()
                 .items_center()
                 .gap(s(10.0, scale))
-                .child(
-                    div()
-                        .flex_none()
-                        .min_w(s(44.0, scale))
-                        .text_size(s(11.5, scale))
-                        .text_color(c(TEXT_SECONDARY))
-                        .child(if has_track {
-                            if is_buffering {
-                                "...".to_string()
-                            } else {
-                                format_millis(pos_ms)
-                            }
+                .child({
+                    let st_time = state_entity.clone();
+                    let time_label = if has_track {
+                        if is_buffering {
+                            "...".to_string()
                         } else {
-                            "00:00".to_string()
-                        }),
-                )
+                            format_time_display(pos_ms, dur_ms, show_time_remaining)
+                        }
+                    } else {
+                        "00:00".to_string()
+                    };
+                    div()
+                        .id("gm-time-toggle")
+                        .flex_none()
+                        .min_w(s(50.0, scale))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            st_time.update(cx, |s, cx| s.toggle_time_remaining(cx));
+                        })
+                        .child(render_locked_time_text(
+                            &time_label,
+                            11.5,
+                            scale,
+                            c(TEXT_SECONDARY),
+                        ))
+                })
                 .child(
                     div()
                         .id("gm-seeker-hit")
@@ -462,7 +468,7 @@ pub fn render_game_mode(
                                     div()
                                         .h_full()
                                         .w(relative(progress))
-                                        .bg(c(ACCENT_GREEN)),
+                                        .bg(c(ACCENT_PURPLE)),
                                 ),
                         )
                         .child(
@@ -481,14 +487,18 @@ pub fn render_game_mode(
                     div()
                         .flex_none()
                         .min_w(s(44.0, scale))
-                        .text_right()
-                        .text_size(s(11.5, scale))
-                        .text_color(c(TEXT_SECONDARY))
-                        .child(if has_track {
-                            format_millis(dur_ms)
-                        } else {
-                            "00:00".to_string()
-                        }),
+                        .flex()
+                        .justify_end()
+                        .child(render_locked_time_text(
+                            &if has_track {
+                                format_millis(dur_ms)
+                            } else {
+                                "00:00".to_string()
+                            },
+                            11.5,
+                            scale,
+                            c(TEXT_SECONDARY),
+                        )),
                 ),
         );
 
@@ -544,7 +554,7 @@ fn render_track_row(
         })
         .border_1()
         .border_color(if active {
-            c(ACCENT_GREEN)
+            c(ACCENT_PURPLE)
         } else {
             c(BORDER_SUBTLE)
         })
@@ -569,7 +579,7 @@ fn render_track_row(
                     FontWeight::MEDIUM
                 })
                 .text_color(if active {
-                    c(ACCENT_GREEN)
+                    c(ACCENT_PURPLE)
                 } else {
                     c(TEXT_SECONDARY)
                 })
@@ -579,6 +589,7 @@ fn render_track_row(
             div()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -588,31 +599,35 @@ fn render_track_row(
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
-                        .whitespace_nowrap()
-                        .truncate()
-                        .text_size(s(13.0, scale))
-                        .font_weight(if active {
-                            FontWeight::BOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if active {
-                            c(ACCENT_GREEN)
-                        } else {
-                            c(TEXT_PRIMARY)
-                        })
-                        .child(title),
+                        .child(
+                            div()
+                                .text_size(s(13.0, scale))
+                                .font_weight(if active {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if active {
+                                    c(ACCENT_PURPLE)
+                                } else {
+                                    c(TEXT_PRIMARY)
+                                })
+                                .truncate()
+                                .child(title),
+                        ),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
-                        .whitespace_nowrap()
-                        .truncate()
-                        .text_size(s(12.0, scale))
-                        .text_color(c(TEXT_SECONDARY))
-                        .child(subtitle),
+                        .child(
+                            div()
+                                .text_size(s(12.0, scale))
+                                .text_color(c(TEXT_SECONDARY))
+                                .truncate()
+                                .child(subtitle),
+                        ),
                 ),
         )
         .child(

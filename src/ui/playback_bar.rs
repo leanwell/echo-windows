@@ -254,6 +254,11 @@ pub fn render_playback_bar(
     let repeat_mode = state.repeat_mode;
     let pos_ms = state.effective_position_ms();
     let dur_ms = state.duration_ms.max(1);
+    let show_time_remaining = state.show_time_remaining;
+    let shader_bg_active = state.shader_settings.enabled
+        && (matches!(state.route, crate::models::Route::Expanded(_))
+            || state.shader_settings.show_on_browse_pages);
+    let time_color = theme::adaptive_timestamp_color(state.active_cover_luminance, shader_bg_active);
     let progress = if current.is_some() {
         (pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0)
     } else {
@@ -963,17 +968,42 @@ pub fn render_playback_bar(
                         })
                         .when_some(current, |el, track| {
                             el.when(!is_compact, |row| {
+                                let st_time = state_entity.clone();
                                 row.child(
                                     div()
-                                        .text_size(s(13.0, scale))
-                                        .text_color(theme::text_muted())
+                                        .id("playback-time-toggle")
+                                        .flex_none()
+                                        .min_w(s(108.0, scale))
+                                        .flex()
+                                        .justify_end()
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            st_time.update(cx, |s, cx| s.toggle_time_remaining(cx));
+                                        })
                                         .child(if is_buffering {
-                                            "Buffering...".to_string()
+                                            div()
+                                                .text_size(s(13.0, scale))
+                                                .text_color(time_color)
+                                                .child("Buffering...")
                                         } else {
-                                            format!(
+                                            let time_str = format!(
                                                 "{} / {}",
-                                                format_millis(pos_ms),
+                                                theme::format_time_display(
+                                                    pos_ms,
+                                                    dur_ms,
+                                                    show_time_remaining
+                                                ),
                                                 format_millis(dur_ms)
+                                            );
+                                            theme::render_locked_time_text(
+                                                &time_str,
+                                                13.0,
+                                                scale,
+                                                time_color,
                                             )
                                         }),
                                 )
