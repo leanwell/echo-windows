@@ -433,6 +433,18 @@ pub fn format_time_display(pos_ms: u64, dur_ms: u64, show_remaining: bool) -> St
     }
 }
 
+pub fn format_playback_bar_timestamp(pos_ms: u64, dur_ms: u64, show_remaining: bool) -> String {
+    if show_remaining {
+        format_time_display(pos_ms, dur_ms, true)
+    } else {
+        format!(
+            "{} / {}",
+            format_time_display(pos_ms, dur_ms, false),
+            crate::models::format_millis(dur_ms)
+        )
+    }
+}
+
 /// Renders timestamp text with fixed per-character horizontal slots so changing digits
 /// (e.g. `2` vs `3` vs `1`) never shift surrounding layout or jitter horizontally.
 pub fn render_locked_time_text(text: &str, font_size: f32, scale: f32, color: Rgba) -> Div {
@@ -509,5 +521,17 @@ mod tests {
         assert_eq!(format_time_display(126_000, 238_000, false), "02:06");
         assert_eq!(format_time_display(126_000, 238_000, true), "-01:52");
         assert_eq!(format_time_display(250_000, 238_000, true), "-00:00");
+    }
+
+    #[test]
+    fn format_playback_bar_timestamp_hides_duration_when_remaining() {
+        assert_eq!(
+            format_playback_bar_timestamp(126_000, 238_000, false),
+            "02:06 / 03:58"
+        );
+        assert_eq!(
+            format_playback_bar_timestamp(126_000, 238_000, true),
+            "-01:52"
+        );
     }
 }

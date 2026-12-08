@@ -990,14 +990,10 @@ pub fn render_playback_bar(
                                                 .text_color(time_color)
                                                 .child("Buffering...")
                                         } else {
-                                            let time_str = format!(
-                                                "{} / {}",
-                                                theme::format_time_display(
-                                                    pos_ms,
-                                                    dur_ms,
-                                                    show_time_remaining
-                                                ),
-                                                format_millis(dur_ms)
+                                            let time_str = theme::format_playback_bar_timestamp(
+                                                pos_ms,
+                                                dur_ms,
+                                                show_time_remaining,
                                             );
                                             theme::render_locked_time_text(
                                                 &time_str,
