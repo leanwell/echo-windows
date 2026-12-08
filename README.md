@@ -9,7 +9,26 @@
 
 Echo brings native GPU-rendered playback, real-time audio-reactive shaders, and syllable-synced karaoke lyrics to YouTube Music on Windows without Electron or embedded browser overhead.
 
+## Performance & Resource Usage
+
+Measured on Windows x64 (`target\release\echo.exe`) using [`scripts/measure-perf.ps1`](scripts/measure-perf.ps1). RAM is reported as Windows Task Manager Memory (`Private WS`).
+
+| Mode / Scenario | RAM (`Private WS`) | CPU | GPU Engine | GPU Shared |
+| --- | ---: | ---: | ---: | ---: |
+| **Game Mode — Idle (Minimized)** | `1.95 MB` avg (`3.31 MB` peak) | `0.13%` avg | `0%` | `33.12 MB` avg |
+| **Game Mode — Playing (Minimized)** | **`5.19 MB`** avg (`6.27 MB` peak) | **`0.21%`** avg | **`0%`** | `33.23 MB` avg |
+| **Game Mode — Playing (Maximized)** | `26.70 MB` avg (`26.86 MB` peak) | `0.22%` avg | `0.73%` avg | `41.94 MB` avg |
+| **Normal Mode — Idle (Shaders Off)** | `94.29 MB` avg (`95.67 MB` peak) | `0.18%` avg | `0%` | `66.53 MB` avg |
+| **Normal Mode — Playing (Shaders Off)** | `167.25 MB` avg (`190.78 MB` peak) | `1.34%` avg | `28.70%` avg | `126.17 MB` avg |
+| **Normal Mode — Playing (Shaders On)** | `170.18 MB` avg (`198.29 MB` peak) | `1.64%` avg | `37.54%` avg | `121.89 MB` avg |
+| **Normal Mode — 720p Animated Art** | `321.98 MB` avg (`344.08 MB` peak) | `1.88%` avg | `27.16%` avg | `236.55 MB` avg |
+
 ## Features
+
+### Game Mode (Ultra-Low Footprint)
+- **Audio-Only Stripped Mode (`Ctrl+Shift+G`)**: Switches Echo to a flat pure-black (`#000000`) text-only player with Echo's purple accent, keeping core playback, queue, search, saved tracks/playlists, and Windows SMTC media keys active while freeing CPU, GPU, and RAM for games.
+- **Full Cache & GPU Reclamation**: Immediately cancels non-audio tasks, unloads ONNX stem sessions, clears in-memory image caches and D3D11 atlas textures (`window.drop_image`), and trims the Windows working set (`K32EmptyWorkingSet`).
+- **Throttled Redraws & Persistence**: Caps UI progress updates to `1 Hz` when visible and `0 Hz` when minimized, limits audio prefetch to the next 1 track, and persists across restarts so Echo can cold-boot straight into Game Mode without loading artwork or shaders.
 
 ### Discovery & Library
 - **Home & Discover**: Responsive grids for personalized top picks, playlists, new releases, and top artists, with right-click glass context menus to save, queue, add to playlists, or remove tracks from your Home list.
@@ -50,6 +69,7 @@ Echo brings native GPU-rendered playback, real-time audio-reactive shaders, and 
 | `Up` / `Down` | Volume up / down | Workspace (outside search input) |
 | `M` | Toggle mute | Workspace (outside search input) |
 | `E` | Toggle Expanded Player | Workspace (outside search input) |
+| `Ctrl+Shift+G` | Toggle Game Mode | Workspace |
 | `N` / `P` | Next / Previous track | Workspace (outside search input) |
 
 ## Getting Started (Windows)
