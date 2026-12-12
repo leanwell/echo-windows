@@ -1961,6 +1961,7 @@ fn render_live_search_dropdown(
 
     enum LiveHit {
         Song(crate::models::Track),
+        Video(crate::models::Track),
         Album(crate::models::AlbumItem),
         Artist(crate::models::ArtistItem),
     }
@@ -2141,13 +2142,28 @@ fn render_live_search_dropdown(
                     hits.push(LiveHit::Song(t.clone()));
                     used_songs += 1;
                 }
-                if let Some(alb) = res.albums.iter().find(|a| !a.is_playlist) {
+                let video_slots = if used_songs < 2 { 3 - used_songs } else { 2 };
+                let mut used_videos = 0usize;
+                for v in res.videos.iter().take(video_slots) {
+                    if hits.len() >= 6 {
+                        break;
+                    }
+                    hits.push(LiveHit::Video(v.clone()));
+                    used_videos += 1;
+                }
+                if hits.len() < 6
+                    && let Some(alb) = res.albums.iter().find(|a| !a.is_playlist)
+                {
                     hits.push(LiveHit::Album(alb.clone()));
                 }
-                if let Some(pl) = res.albums.iter().find(|a| a.is_playlist) {
+                if hits.len() < 6
+                    && let Some(pl) = res.albums.iter().find(|a| a.is_playlist)
+                {
                     hits.push(LiveHit::Album(pl.clone()));
                 }
-                if let Some(artist) = res.artists.first() {
+                if hits.len() < 6
+                    && let Some(artist) = res.artists.first()
+                {
                     hits.push(LiveHit::Artist(artist.clone()));
                 }
                 for t in res.songs.iter().skip(used_songs) {
@@ -2155,6 +2171,12 @@ fn render_live_search_dropdown(
                         break;
                     }
                     hits.push(LiveHit::Song(t.clone()));
+                }
+                for v in res.videos.iter().skip(used_videos) {
+                    if hits.len() >= 6 {
+                        break;
+                    }
+                    hits.push(LiveHit::Video(v.clone()));
                 }
 
                 if hits.is_empty() {
@@ -2178,6 +2200,11 @@ fn render_live_search_dropdown(
                                     format!("{}  Song", t.artist),
                                     t.thumbnail_url.clone(),
                                 ),
+                                LiveHit::Video(v) => (
+                                    v.title.clone(),
+                                    format!("{}  ·  Video", v.artist),
+                                    v.thumbnail_url.clone(),
+                                ),
                                 LiveHit::Album(a) => (
                                     a.title.clone(),
                                     format!(
@@ -2193,6 +2220,7 @@ fn render_live_search_dropdown(
                             };
                             let key_id = match &hit {
                                 LiveHit::Song(t) => format!("live-hit-{row_idx}-{}", t.id),
+                                LiveHit::Video(v) => format!("live-hit-{row_idx}-{}", v.id),
                                 LiveHit::Album(a) => format!("live-hit-{row_idx}-{}", a.id),
                                 LiveHit::Artist(a) => format!("live-hit-{row_idx}-{}", a.id),
                             };
@@ -2206,11 +2234,14 @@ fn render_live_search_dropdown(
                             let query_for_hit = query.clone();
                             let hit_for_click = match &hit {
                                 LiveHit::Song(t) => LiveHit::Song(t.clone()),
+                                LiveHit::Video(v) => LiveHit::Video(v.clone()),
                                 LiveHit::Album(a) => LiveHit::Album(a.clone()),
                                 LiveHit::Artist(a) => LiveHit::Artist(a.clone()),
                             };
                             let is_track_saved = match &hit {
-                                LiveHit::Song(t) => state.saved_track_ids.contains(&t.id),
+                                LiveHit::Song(t) | LiveHit::Video(t) => {
+                                    state.saved_track_ids.contains(&t.id)
+                                }
                                 _ => false,
                             };
                             let is_album_saved = match &hit {
@@ -2222,7 +2253,7 @@ fn render_live_search_dropdown(
                                 Rc::new(move |position, cx| {
                                     let mut items = Vec::new();
                                     match &hit {
-                                        LiveHit::Song(track) => {
+                                        LiveHit::Song(track) | LiveHit::Video(track) => {
                                             let st_q = state_menu.clone();
                                             let tr_q = track.clone();
                                             items.push(ContextMenuItem {
@@ -2333,7 +2364,7 @@ fn render_live_search_dropdown(
                                     });
                                     let q_rec = query_for_hit.clone();
                                     match &hit_for_click {
-                                        LiveHit::Song(track) => {
+                                        LiveHit::Song(track) | LiveHit::Video(track) => {
                                             let single = track.clone();
                                             state_click.update(cx, |s, cx| {
                                                 s.record_search_history(&q_rec);
@@ -3543,6 +3574,7 @@ fn render_settings_modal(
         audio_level,
         beat_pulse,
         game_mode,
+        include_youtube_videos,
     ) = {
         let s = state_entity.read(cx);
         let cur = s.current_track().cloned();
@@ -3570,6 +3602,7 @@ fn render_settings_modal(
             s.audio_level,
             s.beat_pulse,
             s.game_mode,
+            s.include_youtube_videos,
         )
     };
 
@@ -3613,6 +3646,21 @@ fn render_settings_modal(
                                 cx.notify();
                             });
                         }
+                    }
+                },
+            ))
+            .child(settings_toggle_row(
+                "search-include-youtube-videos",
+                "Include YouTube videos in search",
+                "Search independent YouTube uploads alongside official YouTube Music songs.",
+                include_youtube_videos,
+                scale,
+                {
+                    let st = state_entity.clone();
+                    move |cx| {
+                        st.update(cx, |s, cx| {
+                            s.set_include_youtube_videos(!s.include_youtube_videos, cx);
+                        });
                     }
                 },
             ))

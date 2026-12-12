@@ -2,6 +2,19 @@
 
 All notable changes to Echo are documented in this file.
 
+## [v0.1.2] - 2026-12-12
+
+### Added
+- **YouTube Video Search for Independent Artists:** Queries YouTube Music Videos and regular YouTube videos in parallel alongside official Songs, deduplicated by ID and filtered to playable music-length uploads (`30s–15 min`, excluding livestreams, premieres, and Shorts).
+- **Search Filter Pills & Video Surfaces:** Added `All / Songs / Videos / Albums / Playlists / Artists` filter pills and a **Videos** section with a subtle `Video` badge on Search, plus video matches in `Ctrl+F` live search and Game Mode search.
+- **Indie Channel & Radio Fallbacks:** Clicking a non-OAC YouTube creator falls back to their channel uploads, and Up Next/Radio falls back to the artist's channel or active search videos when YTM radio returns empty.
+- **4:3 Thumbnail Letterbox Auto-Crop:** Automatically trims symmetric black letterbox bars on 4:3 YouTube thumbnails for clean square covers, SMTC artwork, and ambient shader palettes.
+- **Settings Toggle:** Added **Include YouTube videos in search** under **Settings → General** (default On).
+
+### Fixed
+- Show remaining time without the total duration suffix in the playback bar.
+- Use `www.youtube.com` in the `yt-dlp` fallback URL so non-YTM videos resolve reliably.
+
 ## [v0.1.1] - 2026-12-08
 
 ### Added

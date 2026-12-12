@@ -561,7 +561,7 @@ impl ImageCache {
         let bytes = self.fetch_or_read_disk(url, url).await?;
 
         let decoded = tokio::task::spawn_blocking(move || {
-            let dyn_img = image::load_from_memory(&bytes).ok()?;
+            let dyn_img = crop_video_letterbox(image::load_from_memory(&bytes).ok()?);
             let palette = if compute_palette {
                 Some(extract_ambient_palette(&dyn_img))
             } else {
@@ -644,9 +644,16 @@ impl ImageCache {
             if is_cancelled(&cancel) {
                 return None;
             }
-            let dyn_img = image::load_from_memory(&bytes).ok()?;
+            let raw_img = image::load_from_memory(&bytes).ok()?;
+            let raw_dims = raw_img.dimensions();
+            let dyn_img = crop_video_letterbox(raw_img);
+            let smtc_bytes: &[u8] = if dyn_img.dimensions() != raw_dims {
+                &[]
+            } else {
+                &bytes
+            };
             let local_cover_path =
-                write_smtc_cover_file(&smtc_disk_dir, smtc_hash, &bytes, &dyn_img);
+                write_smtc_cover_file(&smtc_disk_dir, smtc_hash, smtc_bytes, &dyn_img);
             let palette = extract_ambient_palette(&dyn_img);
             let cover_luminance = compute_cover_luminance(&dyn_img);
             let hi_img = if dyn_img.width() > 500 || dyn_img.height() > 500 {
@@ -684,6 +691,75 @@ impl ImageCache {
         self.memory.lock().put(cache_key, decoded.hi_res.clone());
         Some(decoded)
     }
+}
+
+/// Strips symmetric black letterbox bars from 4:3 YouTube video thumbnails (e.g. 480x360
+/// `hqdefault.jpg`) while leaving square album covers, clean 16:9 art, and dark covers intact.
+pub(crate) fn crop_video_letterbox(img: DynamicImage) -> DynamicImage {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 || w <= h {
+        return img;
+    }
+    let ratio = w as f32 / h as f32;
+    if !(1.25..=1.45).contains(&ratio) {
+        return img;
+    }
+
+    let rgb = img.to_rgb8();
+    let step_x = (w / 64).max(1) as usize;
+    let is_black_row = |y: u32| -> bool {
+        let mut total = 0usize;
+        let mut black = 0usize;
+        for x in (0..w).step_by(step_x) {
+            let p = rgb.get_pixel(x, y).0;
+            total += 1;
+            if p[0] <= 14 && p[1] <= 14 && p[2] <= 14 {
+                black += 1;
+            }
+        }
+        total > 0 && black * 100 >= total * 98
+    };
+
+    let max_scan = h / 4;
+    let mut top = 0u32;
+    while top < max_scan && is_black_row(top) {
+        top += 1;
+    }
+
+    let mut bottom = 0u32;
+    while bottom < max_scan && is_black_row(h - 1 - bottom) {
+        bottom += 1;
+    }
+
+    let min_bar = (h / 16).max(8);
+    if top < min_bar || bottom < min_bar {
+        return img;
+    }
+    if top.abs_diff(bottom) > (h / 20).max(4) {
+        return img;
+    }
+
+    let new_h = h.saturating_sub(top + bottom);
+    if new_h < h / 2 {
+        return img;
+    }
+
+    let step_y = (new_h / 16).max(1) as usize;
+    let mut has_non_black_center = false;
+    'center: for y in (top..(h - bottom)).step_by(step_y) {
+        for x in (0..w).step_by(step_x) {
+            let p = rgb.get_pixel(x, y).0;
+            if p[0] > 24 || p[1] > 24 || p[2] > 24 {
+                has_non_black_center = true;
+                break 'center;
+            }
+        }
+    }
+    if !has_non_black_center {
+        return img;
+    }
+
+    img.crop_imm(0, top, w, new_h)
 }
 
 fn write_smtc_cover_file(
@@ -1067,6 +1143,7 @@ mod tests {
             year: Some("2025".to_string()),
             duration_secs: 210,
             thumbnail_url: None,
+            is_video: false,
         };
         store.save_track(&track).expect("save track");
         assert_eq!(store.list_saved_tracks().expect("list").len(), 1);
@@ -1140,6 +1217,7 @@ mod tests {
             year: None,
             duration_secs: 180,
             thumbnail_url: None,
+            is_video: false,
         };
         store.record_play(&track).expect("record play");
         assert_eq!(store.top_played_tracks(5).expect("top played").len(), 1);
@@ -1167,6 +1245,7 @@ mod tests {
             year: None,
             duration_secs: 120,
             thumbnail_url: None,
+            is_video: false,
         };
         let t2 = Track {
             id: "r2".to_string(),
@@ -1294,5 +1373,51 @@ mod tests {
                 .expect("after clear")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn crops_symmetric_4_3_letterbox_bars() {
+        let mut rgba = RgbaImage::from_pixel(480, 360, Rgba([0, 0, 0, 255]));
+        for y in 45..315 {
+            for x in 0..480 {
+                rgba.put_pixel(x, y, Rgba([180, 90, 210, 255]));
+            }
+        }
+        let cropped = crop_video_letterbox(DynamicImage::ImageRgba8(rgba));
+        assert_eq!(cropped.dimensions(), (480, 270));
+    }
+
+    #[test]
+    fn preserves_square_and_dark_album_art() {
+        // Square 1:1 album cover with black top/bottom bands must NOT be cropped.
+        let mut square = RgbaImage::from_pixel(300, 300, Rgba([0, 0, 0, 255]));
+        for y in 45..255 {
+            for x in 0..300 {
+                square.put_pixel(x, y, Rgba([220, 40, 40, 255]));
+            }
+        }
+        let square_out = crop_video_letterbox(DynamicImage::ImageRgba8(square));
+        assert_eq!(square_out.dimensions(), (300, 300));
+
+        // All-black 4:3 cover must NOT be cropped.
+        let black = RgbaImage::from_pixel(480, 360, Rgba([4, 4, 4, 255]));
+        let black_out = crop_video_letterbox(DynamicImage::ImageRgba8(black));
+        assert_eq!(black_out.dimensions(), (480, 360));
+    }
+
+    #[test]
+    fn deserializes_legacy_track_json_without_is_video() {
+        let legacy_json = r#"{
+            "id": "legacy1",
+            "title": "Legacy Song",
+            "artist": "Legacy Artist",
+            "album": null,
+            "year": "2022",
+            "duration_secs": 200,
+            "thumbnail_url": null
+        }"#;
+        let track: Track = serde_json::from_str(legacy_json).expect("legacy track json");
+        assert_eq!(track.id, "legacy1");
+        assert!(!track.is_video);
     }
 }

@@ -7,7 +7,10 @@ use gpui::{
     Window, div, img, px, relative, svg,
 };
 
-use crate::models::{AlbumItem, ArtistItem, CustomPlaylist, LoadState, Route, Track, format_duration};
+use crate::models::{
+    AlbumItem, ArtistItem, CustomPlaylist, LoadState, Route, SearchFilterTab, Track,
+    format_duration,
+};
 use crate::state::EchoState;
 use crate::ui::carousel::{
     CardHoverState, CarouselCardData, CarouselScrollState, ContextMenuItem, ContextMenuRequest,
@@ -513,7 +516,11 @@ fn render_search(
             )
             .into_any_element(),
         LoadState::Loaded(res) => {
-            if res.songs.is_empty() && res.albums.is_empty() && res.artists.is_empty() {
+            if res.songs.is_empty()
+                && res.videos.is_empty()
+                && res.albums.is_empty()
+                && res.artists.is_empty()
+            {
                 div()
                     .p(s(28.0, scale))
                     .rounded(s(10.0, scale))
@@ -525,33 +532,6 @@ fn render_search(
                     .child(format!("No YouTube Music results found for \"{query}\"."))
                     .into_any_element()
             } else {
-                let songs_block = div()
-                    .flex()
-                    .flex_col()
-                    .gap(s(12.0, scale))
-                    .child(
-                        div()
-                            .text_size(s(26.0, scale))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::text_primary())
-                            .child("Songs"),
-                    )
-                    .children(res.songs.iter().take(10).enumerate().map(|(idx, track)| {
-                        render_track_row(
-                            "search-song",
-                            state_entity,
-                            &res.songs,
-                            idx,
-                            track,
-                            true,
-                            false,
-                            None,
-                            &on_open_menu,
-                            scale,
-                            cx,
-                        )
-                    }));
-
                 let album_cards: Vec<CarouselCardData> = res
                     .albums
                     .iter()
@@ -572,45 +552,320 @@ fn render_search(
                     .map(|artist| artist_to_card(state_entity, artist, cx))
                     .collect();
 
-                div()
+                let effective_filter = match state.search_filter {
+                    SearchFilterTab::Songs if res.songs.is_empty() => SearchFilterTab::All,
+                    SearchFilterTab::Videos if res.videos.is_empty() => SearchFilterTab::All,
+                    SearchFilterTab::Albums if album_cards.is_empty() => SearchFilterTab::All,
+                    SearchFilterTab::Playlists if playlist_cards.is_empty() => SearchFilterTab::All,
+                    SearchFilterTab::Artists if artist_cards.is_empty() => SearchFilterTab::All,
+                    other => other,
+                };
+
+                let mut pills: Vec<(SearchFilterTab, String)> =
+                    vec![(SearchFilterTab::All, "All".to_string())];
+                if !res.songs.is_empty() {
+                    pills.push((
+                        SearchFilterTab::Songs,
+                        format!("Songs ({})", res.songs.len()),
+                    ));
+                }
+                if !res.videos.is_empty() {
+                    pills.push((
+                        SearchFilterTab::Videos,
+                        format!("Videos ({})", res.videos.len()),
+                    ));
+                }
+                if !album_cards.is_empty() {
+                    pills.push((
+                        SearchFilterTab::Albums,
+                        format!("Albums ({})", album_cards.len()),
+                    ));
+                }
+                if !playlist_cards.is_empty() {
+                    pills.push((
+                        SearchFilterTab::Playlists,
+                        format!("Playlists ({})", playlist_cards.len()),
+                    ));
+                }
+                if !artist_cards.is_empty() {
+                    pills.push((
+                        SearchFilterTab::Artists,
+                        format!("Artists ({})", artist_cards.len()),
+                    ));
+                }
+
+                let filter_bar = div()
                     .flex()
-                    .flex_col()
-                    .gap(s(32.0, scale))
-                    .when(!res.songs.is_empty(), |el| el.child(songs_block))
-                    .when(!album_cards.is_empty(), |el| {
-                        el.child(render_carousel_section(
-                            "search-albums",
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(s(8.0, scale))
+                    .children(pills.into_iter().map(|(tab, label)| {
+                        let is_active = effective_filter == tab;
+                        let pill_id = format!("search-filter-{tab:?}");
+                        let bg = if is_active {
+                            theme::active_pill()
+                        } else {
+                            theme::glass_surface()
+                        };
+                        let fg = if is_active {
+                            theme::text_primary()
+                        } else {
+                            theme::text_secondary()
+                        };
+                        let pill = div()
+                            .id(SharedString::from(pill_id.clone()))
+                            .px(s(14.0, scale))
+                            .py(s(7.0, scale))
+                            .rounded(s(18.0, scale))
+                            .border_1()
+                            .border_color(theme::glass_border())
+                            .cursor_pointer()
+                            .text_size(s(13.0, scale))
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(fg)
+                            .on_click({
+                                let entity = state_entity.clone();
+                                move |_, _, cx| {
+                                    entity.update(cx, |s, cx| s.set_search_filter(tab, cx));
+                                }
+                            })
+                            .child(label);
+                        theme::apply_smooth_hover(
+                            pill,
+                            pill_id,
+                            bg,
+                            theme::glass_surface_hover(),
+                        )
+                    }));
+
+                let render_track_section =
+                    |title: &'static str,
+                     prefix: &'static str,
+                     tracks: &[Track],
+                     limit: Option<usize>,
+                     see_all_tab: Option<SearchFilterTab>,
+                     cx: &App| {
+                        let total = tracks.len();
+                        let shown = limit.map_or(total, |n| total.min(n));
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(s(12.0, scale))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(s(26.0, scale))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::text_primary())
+                                            .child(title),
+                                    )
+                                    .when_some(
+                                        see_all_tab.filter(|_| total > shown),
+                                        |el, tab| {
+                                            let btn_id = format!("{prefix}-see-all");
+                                            let btn = div()
+                                                .id(SharedString::from(btn_id.clone()))
+                                                .px(s(12.0, scale))
+                                                .py(s(5.0, scale))
+                                                .rounded(s(14.0, scale))
+                                                .border_1()
+                                                .border_color(theme::glass_border())
+                                                .cursor_pointer()
+                                                .text_size(s(12.0, scale))
+                                                .text_color(theme::text_secondary())
+                                                .on_click({
+                                                    let entity = state_entity.clone();
+                                                    move |_, _, cx| {
+                                                        entity.update(cx, |s, cx| {
+                                                            s.set_search_filter(tab, cx)
+                                                        });
+                                                    }
+                                                })
+                                                .child(format!("See all ({total})"));
+                                            el.child(theme::apply_smooth_hover(
+                                                btn,
+                                                btn_id,
+                                                theme::glass_surface(),
+                                                theme::glass_surface_hover(),
+                                            ))
+                                        },
+                                    ),
+                            )
+                            .children(tracks.iter().take(shown).enumerate().map(|(idx, track)| {
+                                render_track_row(
+                                    prefix,
+                                    state_entity,
+                                    tracks,
+                                    idx,
+                                    track,
+                                    true,
+                                    false,
+                                    None,
+                                    &on_open_menu,
+                                    scale,
+                                    cx,
+                                )
+                            }))
+                    };
+
+                match effective_filter {
+                    SearchFilterTab::All => {
+                        let songs_block = if !res.songs.is_empty() {
+                            Some(render_track_section(
+                                "Songs",
+                                "search-song",
+                                &res.songs,
+                                Some(10),
+                                Some(SearchFilterTab::Songs),
+                                cx,
+                            ))
+                        } else {
+                            None
+                        };
+                        let videos_block = if !res.videos.is_empty() {
+                            Some(render_track_section(
+                                "Videos",
+                                "search-video",
+                                &res.videos,
+                                Some(10),
+                                Some(SearchFilterTab::Videos),
+                                cx,
+                            ))
+                        } else {
+                            None
+                        };
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(s(28.0, scale))
+                            .child(filter_bar)
+                            .when_some(songs_block, |el, block| el.child(block))
+                            .when_some(videos_block, |el, block| el.child(block))
+                            .when(!album_cards.is_empty(), |el| {
+                                el.child(render_carousel_section(
+                                    "search-albums",
+                                    "Albums",
+                                    &handles.search_albums,
+                                    hover_state,
+                                    on_hover_card,
+                                    SectionStatus::Ready(album_cards),
+                                    scale,
+                                ))
+                            })
+                            .when(!playlist_cards.is_empty(), |el| {
+                                el.child(render_carousel_section(
+                                    "search-playlists",
+                                    "Playlists",
+                                    &handles.search_playlists,
+                                    hover_state,
+                                    on_hover_card,
+                                    SectionStatus::Ready(playlist_cards),
+                                    scale,
+                                ))
+                            })
+                            .when(!artist_cards.is_empty(), |el| {
+                                el.child(render_carousel_section(
+                                    "search-artists",
+                                    "Artists",
+                                    &handles.search_artists,
+                                    hover_state,
+                                    on_hover_card,
+                                    SectionStatus::Ready(artist_cards),
+                                    scale,
+                                ))
+                            })
+                            .into_any_element()
+                    }
+                    SearchFilterTab::Songs => {
+                        let block = render_track_section(
+                            "Songs",
+                            "search-song",
+                            &res.songs,
+                            None,
+                            None,
+                            cx,
+                        );
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(s(24.0, scale))
+                            .child(filter_bar)
+                            .child(block)
+                            .into_any_element()
+                    }
+                    SearchFilterTab::Videos => {
+                        let block = render_track_section(
+                            "Videos",
+                            "search-video",
+                            &res.videos,
+                            None,
+                            None,
+                            cx,
+                        );
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(s(24.0, scale))
+                            .child(filter_bar)
+                            .child(block)
+                            .into_any_element()
+                    }
+                    SearchFilterTab::Albums => div()
+                        .flex()
+                        .flex_col()
+                        .gap(s(24.0, scale))
+                        .child(filter_bar)
+                        .child(render_grid_section(
+                            "search-albums-grid",
                             "Albums",
-                            &handles.search_albums,
+                            viewport_width,
                             hover_state,
                             on_hover_card,
                             SectionStatus::Ready(album_cards),
                             scale,
                         ))
-                    })
-                    .when(!playlist_cards.is_empty(), |el| {
-                        el.child(render_carousel_section(
-                            "search-playlists",
+                        .into_any_element(),
+                    SearchFilterTab::Playlists => div()
+                        .flex()
+                        .flex_col()
+                        .gap(s(24.0, scale))
+                        .child(filter_bar)
+                        .child(render_grid_section(
+                            "search-playlists-grid",
                             "Playlists",
-                            &handles.search_playlists,
+                            viewport_width,
                             hover_state,
                             on_hover_card,
                             SectionStatus::Ready(playlist_cards),
                             scale,
                         ))
-                    })
-                    .when(!artist_cards.is_empty(), |el| {
-                        el.child(render_carousel_section(
-                            "search-artists",
+                        .into_any_element(),
+                    SearchFilterTab::Artists => div()
+                        .flex()
+                        .flex_col()
+                        .gap(s(24.0, scale))
+                        .child(filter_bar)
+                        .child(render_grid_section(
+                            "search-artists-grid",
                             "Artists",
-                            &handles.search_artists,
+                            viewport_width,
                             hover_state,
                             on_hover_card,
                             SectionStatus::Ready(artist_cards),
                             scale,
                         ))
-                    })
-                    .into_any_element()
+                        .into_any_element(),
+                }
             }
         }
     };
@@ -1902,7 +2157,7 @@ fn render_track_row(
         })
         .on_click({
             let entity = state_entity.clone();
-            let record_search_song = prefix == "search-song";
+            let record_search_song = prefix == "search-song" || prefix == "search-video";
             move |_, _, cx| {
                 if play_as_radio {
                     entity.update(cx, |s, cx| {
@@ -1960,11 +2215,36 @@ fn render_track_row(
                         )
                         .child(
                             div()
-                                .text_size(s(13.0, scale))
-                                .line_height(relative(1.15))
-                                .text_color(theme::text_secondary())
-                                .truncate()
-                                .child(track.artist.clone()),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(s(6.0, scale))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(s(13.0, scale))
+                                        .line_height(relative(1.15))
+                                        .text_color(theme::text_secondary())
+                                        .truncate()
+                                        .child(track.artist.clone()),
+                                )
+                                .when(track.is_video, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_none()
+                                            .px(s(6.0, scale))
+                                            .py(s(1.0, scale))
+                                            .rounded(s(4.0, scale))
+                                            .bg(theme::glass_surface())
+                                            .border_1()
+                                            .border_color(theme::glass_border())
+                                            .text_size(s(11.0, scale))
+                                            .line_height(relative(1.1))
+                                            .text_color(theme::text_secondary())
+                                            .child("Video"),
+                                    )
+                                }),
                         ),
                 ),
         )

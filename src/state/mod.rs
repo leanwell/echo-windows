@@ -13,7 +13,7 @@ use crate::models::{
     EqPreset, EqSettings, ExpandedTab, KaraokeMethod, KaraokeRuntimeStatus, KaraokeSettings,
     LoadState, LyricsAlign, LyricsData, LyricsSettings, LyricsSource, LyricsSourceAttemptStatus,
     LyricsTheme, MotionSettings, PlaylistModalRequest, ReleaseUpdateInfo, RepeatMode, Route,
-    SearchResults, ShaderSettings, SyncKind, Track, UpdateCheckState,
+    SearchFilterTab, SearchResults, ShaderSettings, SyncKind, Track, UpdateCheckState,
 };
 use crate::services::audio::{AudioCommand, AudioEvent, AudioHandle};
 use crate::services::lyrics::{LyricsFetchOptions, LyricsFetchOutcome, LyricsService};
@@ -361,10 +361,12 @@ pub struct EchoState {
     pub search_open: bool,
     pub search_query: String,
     pub search_results: LoadState<SearchResults>,
+    pub search_filter: SearchFilterTab,
     pub search_history: Vec<String>,
     pub search_song_history: Vec<Track>,
     pub live_search_query: String,
     pub live_search_results: LoadState<SearchResults>,
+    pub include_youtube_videos: bool,
     pub ui_scale: f32,
 
     pub home_picks: LoadState<Vec<Track>>,
@@ -597,6 +599,13 @@ impl EchoState {
             .ok()
             .flatten()
             .is_some_and(|v| v == "1");
+        let include_youtube_videos = services
+            .store
+            .get_setting("include_youtube_videos")
+            .ok()
+            .flatten()
+            .map(|v| v != "0")
+            .unwrap_or(true);
         let mut search_history = services
             .store
             .get_setting("search_history")
@@ -644,10 +653,12 @@ impl EchoState {
             search_open: false,
             search_query: String::new(),
             search_results: LoadState::Idle,
+            search_filter: SearchFilterTab::All,
             search_history,
             search_song_history,
             live_search_query: String::new(),
             live_search_results: LoadState::Idle,
+            include_youtube_videos,
             ui_scale,
             home_picks: LoadState::Idle,
             home_recently_played: Vec::new(),
@@ -1374,6 +1385,7 @@ impl EchoState {
 
         let ytm = self.services.ytm.clone();
         let rt = self.services.runtime.clone();
+        let include_videos = self.include_youtube_videos;
         self._live_search_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(280))
@@ -1381,7 +1393,7 @@ impl EchoState {
 
             let (tx, rx) = tokio::sync::oneshot::channel();
             rt.spawn(async move {
-                let _ = tx.send(ytm.search(&trimmed).await);
+                let _ = tx.send(ytm.search(&trimmed, include_videos).await);
             });
             if let Ok(res) = rx.await {
                 let _ = this.update(cx, |state, cx| {
@@ -1723,9 +1735,36 @@ impl EchoState {
         cx.notify();
     }
 
+    pub fn set_search_filter(&mut self, filter: SearchFilterTab, cx: &mut Context<Self>) {
+        if self.search_filter == filter {
+            return;
+        }
+        self.search_filter = filter;
+        cx.notify();
+    }
+
+    pub fn set_include_youtube_videos(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.include_youtube_videos = enabled;
+        let _ = self
+            .services
+            .store
+            .set_setting("include_youtube_videos", if enabled { "1" } else { "0" });
+        if !self.live_search_query.is_empty() {
+            let q = self.live_search_query.clone();
+            self.request_live_search(q, cx);
+        }
+        if self.route == Route::Search && !self.search_query.is_empty() {
+            let q = self.search_query.clone();
+            self.submit_search(q, cx);
+            return;
+        }
+        cx.notify();
+    }
+
     pub fn submit_search(&mut self, query: String, cx: &mut Context<Self>) {
         let trimmed = crate::services::ytm::sanitize_search_query(&query);
         self.search_query = trimmed.clone();
+        self.search_filter = SearchFilterTab::All;
         if trimmed.is_empty() {
             return;
         }
@@ -1741,9 +1780,10 @@ impl EchoState {
 
         let ytm = self.services.ytm.clone();
         let rt = self.services.runtime.clone();
+        let include_videos = self.include_youtube_videos;
         self.spawn_tokio(
             rt,
-            async move { ytm.search(&trimmed).await },
+            async move { ytm.search(&trimmed, include_videos).await },
             cx,
             |state, res, cx| {
                 match res {
@@ -3199,8 +3239,13 @@ impl EchoState {
         self.eq_settings = EqSettings::default();
         self.crossfade_enabled = false;
         self.crossfade_intensity = 0.50;
+        self.include_youtube_videos = true;
         let _ = self.services.store.set_setting("crossfade_enabled", "0");
         let _ = self.services.store.set_setting("crossfade_intensity", "0.50");
+        let _ = self
+            .services
+            .store
+            .set_setting("include_youtube_videos", "1");
         self.services.audio.send(AudioCommand::SetCrossfade {
             enabled: false,
             intensity: 0.50,
@@ -3276,6 +3321,7 @@ impl EchoState {
             crossfade_enabled: self.crossfade_enabled,
             crossfade_intensity: self.crossfade_intensity,
             game_mode: self.game_mode,
+            include_youtube_videos: self.include_youtube_videos,
         };
         serde_json::to_string_pretty(&payload).unwrap_or_default()
     }
@@ -3296,7 +3342,12 @@ impl EchoState {
         self.eq_settings = parsed.eq_settings.clamped();
         self.crossfade_enabled = parsed.crossfade_enabled;
         self.crossfade_intensity = parsed.crossfade_intensity.clamp(0.10, 1.00);
+        self.include_youtube_videos = parsed.include_youtube_videos;
         let _ = self.services.store.set_setting("ui_scale", &format!("{scale:.2}"));
+        let _ = self.services.store.set_setting(
+            "include_youtube_videos",
+            if self.include_youtube_videos { "1" } else { "0" },
+        );
         let _ = self.services.store.set_setting(
             "crossfade_enabled",
             if self.crossfade_enabled { "1" } else { "0" },
@@ -4034,27 +4085,63 @@ impl EchoState {
         }
     }
 
+    fn fallback_search_videos_for_queue(&self, exclude_id: &str) -> Vec<Track> {
+        let source_videos: Option<&Vec<Track>> = match &self.search_results {
+            LoadState::Loaded(res) if !res.videos.is_empty() => Some(&res.videos),
+            _ => match &self.live_search_results {
+                LoadState::Loaded(res) if !res.videos.is_empty() => Some(&res.videos),
+                _ => None,
+            },
+        };
+        source_videos
+            .map(|videos| {
+                videos
+                    .iter()
+                    .filter(|t| t.id != exclude_id)
+                    .take(15)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn fetch_and_append_up_next(&mut self, seed_video_id: String, seq: u64, cx: &mut Context<Self>) {
         self.radio_fetching = true;
         self.radio_fetch_seq = self.radio_fetch_seq.wrapping_add(1);
         let rseq = self.radio_fetch_seq;
+        let seed_artist_id = self
+            .current_track()
+            .filter(|t| t.id == seed_video_id)
+            .and_then(|t| t.artist_id.clone());
+        let seed_is_video = self
+            .current_track()
+            .filter(|t| t.id == seed_video_id)
+            .is_some_and(|t| t.is_video);
         let ytm = self.services.ytm.clone();
         let rt = self.services.runtime.clone();
+        let vid_for_cb = seed_video_id.clone();
         self.spawn_track_tokio(
             rt,
-            async move { ytm.fetch_up_next(&seed_video_id).await },
+            async move {
+                ytm.fetch_up_next(&seed_video_id, seed_artist_id.as_deref())
+                    .await
+            },
             cx,
             move |state, res, cx| {
                 if state.radio_fetch_seq == rseq {
                     state.radio_fetching = false;
                 }
-                if state.active_playback_seq == seq
-                    && let Ok(related) = res
-                {
-                    state.queue.append_up_next(related);
-                    state.prefetch_queue_images(cx);
-                    state.prefetch_queue_audio(cx);
-                    cx.notify();
+                if state.active_playback_seq == seq {
+                    let mut related = res.unwrap_or_default();
+                    if related.is_empty() && seed_is_video {
+                        related = state.fallback_search_videos_for_queue(&vid_for_cb);
+                    }
+                    if !related.is_empty() {
+                        state.queue.append_up_next(related);
+                        state.prefetch_queue_images(cx);
+                        state.prefetch_queue_audio(cx);
+                        cx.notify();
+                    }
                 }
             },
         );
@@ -4071,30 +4158,38 @@ impl EchoState {
         if remaining > 2 {
             return;
         }
-        let Some(seed_id) = self
+        let Some(seed_track) = self
             .queue
             .tracks
             .last()
             .or_else(|| self.current_track())
-            .map(|t| t.id.clone())
+            .cloned()
         else {
             return;
         };
+        let seed_id = seed_track.id;
+        let seed_artist_id = seed_track.artist_id;
+        let seed_is_video = seed_track.is_video;
         self.radio_fetching = true;
         self.radio_fetch_seq = self.radio_fetch_seq.wrapping_add(1);
         let rseq = self.radio_fetch_seq;
         let ytm = self.services.ytm.clone();
         let rt = self.services.runtime.clone();
+        let seed_id_cb = seed_id.clone();
         self.spawn_tokio(
             rt,
-            async move { ytm.fetch_up_next(&seed_id).await },
+            async move { ytm.fetch_up_next(&seed_id, seed_artist_id.as_deref()).await },
             cx,
             move |state, res, cx| {
                 if state.radio_fetch_seq != rseq {
                     return;
                 }
                 state.radio_fetching = false;
-                if let Ok(related) = res {
+                let mut related = res.unwrap_or_default();
+                if related.is_empty() && seed_is_video {
+                    related = state.fallback_search_videos_for_queue(&seed_id_cb);
+                }
+                if !related.is_empty() {
                     let before = state.queue.tracks.len();
                     state.queue.append_up_next(related);
                     if state.queue.tracks.len() > before {
@@ -4776,35 +4871,64 @@ impl EchoState {
 
     fn prefetch_live_search_images(&self, res: &SearchResults, cx: &mut Context<Self>) {
         let mut count = 0usize;
+        let mut used_songs = 0usize;
         for t in res.songs.iter().take(2) {
             if let Some(url) = &t.thumbnail_url {
                 self.ensure_image(url, 160, cx);
             }
+            used_songs += 1;
             count += 1;
         }
-        if let Some(alb) = res.albums.iter().find(|a| !a.is_playlist) {
+        let video_slots = if used_songs < 2 { 3 - used_songs } else { 2 };
+        let mut used_videos = 0usize;
+        for v in res.videos.iter().take(video_slots) {
+            if count >= 6 {
+                break;
+            }
+            if let Some(url) = &v.thumbnail_url {
+                self.ensure_image(url, 160, cx);
+            }
+            used_videos += 1;
+            count += 1;
+        }
+        if count < 6
+            && let Some(alb) = res.albums.iter().find(|a| !a.is_playlist)
+        {
             if let Some(url) = &alb.thumbnail_url {
                 self.ensure_image(url, 160, cx);
             }
             count += 1;
         }
-        if let Some(pl) = res.albums.iter().find(|a| a.is_playlist) {
+        if count < 6
+            && let Some(pl) = res.albums.iter().find(|a| a.is_playlist)
+        {
             if let Some(url) = &pl.thumbnail_url {
                 self.ensure_image(url, 160, cx);
             }
             count += 1;
         }
-        if let Some(art) = res.artists.first() {
+        if count < 6
+            && let Some(art) = res.artists.first()
+        {
             if let Some(url) = &art.thumbnail_url {
                 self.ensure_image(url, 160, cx);
             }
             count += 1;
         }
-        for t in res.songs.iter().skip(2) {
+        for t in res.songs.iter().skip(used_songs) {
             if count >= 6 {
                 break;
             }
             if let Some(url) = &t.thumbnail_url {
+                self.ensure_image(url, 160, cx);
+            }
+            count += 1;
+        }
+        for v in res.videos.iter().skip(used_videos) {
+            if count >= 6 {
+                break;
+            }
+            if let Some(url) = &v.thumbnail_url {
                 self.ensure_image(url, 160, cx);
             }
             count += 1;
@@ -4814,6 +4938,11 @@ impl EchoState {
     fn prefetch_search_result_images(&self, res: &SearchResults, cx: &mut Context<Self>) {
         for t in &res.songs {
             if let Some(url) = &t.thumbnail_url {
+                self.ensure_image(url, 160, cx);
+            }
+        }
+        for v in &res.videos {
+            if let Some(url) = &v.thumbnail_url {
                 self.ensure_image(url, 160, cx);
             }
         }
@@ -5100,6 +5229,7 @@ mod tests {
             year: None,
             duration_secs: 180,
             thumbnail_url: None,
+            is_video: false,
         }
     }
 

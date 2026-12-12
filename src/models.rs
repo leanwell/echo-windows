@@ -13,6 +13,8 @@ pub struct Track {
     pub year: Option<String>,
     pub duration_secs: u32,
     pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub is_video: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,8 +107,20 @@ pub struct ArtistDetail {
 #[derive(Clone, Debug, Default)]
 pub struct SearchResults {
     pub songs: Vec<Track>,
+    pub videos: Vec<Track>,
     pub albums: Vec<AlbumItem>,
     pub artists: Vec<ArtistItem>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SearchFilterTab {
+    #[default]
+    All,
+    Songs,
+    Videos,
+    Albums,
+    Playlists,
+    Artists,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -770,6 +784,8 @@ pub struct EchoPreferencesExport {
     pub crossfade_intensity: f32,
     #[serde(default)]
     pub game_mode: bool,
+    #[serde(default = "default_true")]
+    pub include_youtube_videos: bool,
 }
 
 impl Default for EchoPreferencesExport {
@@ -784,6 +800,7 @@ impl Default for EchoPreferencesExport {
             crossfade_enabled: false,
             crossfade_intensity: 0.50,
             game_mode: false,
+            include_youtube_videos: true,
         }
     }
 }
@@ -970,6 +987,7 @@ mod tests {
             year: None,
             duration_secs: 180,
             thumbnail_url: url.map(str::to_string),
+            is_video: false,
         };
         let mut pl = CustomPlaylist {
             id: "local-pl-1".to_string(),

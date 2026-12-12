@@ -752,7 +752,7 @@ fn render_search_tab(
             );
         }
         LoadState::Loaded(results) => {
-            if results.songs.is_empty() {
+            if results.songs.is_empty() && results.videos.is_empty() {
                 col = col.child(
                     div()
                         .w_full()
@@ -763,27 +763,69 @@ fn render_search_tab(
                         .border_color(c(BORDER_SUBTLE))
                         .text_size(s(13.0, scale))
                         .text_color(c(TEXT_SECONDARY))
-                        .child("No matching songs found."),
+                        .child("No matching songs or videos found."),
                 );
             } else {
                 let current_id = state.current_track().map(|t| t.id.as_str());
                 let mut rows = div().w_full().flex().flex_col().gap(s(6.0, scale));
-                for (idx, track) in results.songs.iter().enumerate() {
-                    let is_current = current_id == Some(track.id.as_str());
-                    let st = state_entity.clone();
-                    let tr = track.clone();
-                    rows = rows.child(render_track_row(
-                        SharedString::from(format!("gm-search-song-{idx}")),
-                        format!("{}.", idx + 1),
-                        track.title.clone(),
-                        track.artist.clone(),
-                        format_duration(track.duration_secs),
-                        is_current,
-                        scale,
-                        move |cx| {
-                            st.update(cx, |s, cx| s.play_track_with_radio(tr.clone(), cx));
-                        },
-                    ));
+                if !results.songs.is_empty() {
+                    if !results.videos.is_empty() {
+                        rows = rows.child(
+                            div()
+                                .text_size(s(11.0, scale))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(c(TEXT_SECONDARY))
+                                .child("SONGS"),
+                        );
+                    }
+                    for (idx, track) in results.songs.iter().enumerate() {
+                        let is_current = current_id == Some(track.id.as_str());
+                        let st = state_entity.clone();
+                        let tr = track.clone();
+                        rows = rows.child(render_track_row(
+                            SharedString::from(format!("gm-search-song-{idx}")),
+                            format!("{}.", idx + 1),
+                            track.title.clone(),
+                            track.artist.clone(),
+                            format_duration(track.duration_secs),
+                            is_current,
+                            scale,
+                            move |cx| {
+                                st.update(cx, |s, cx| s.play_track_with_radio(tr.clone(), cx));
+                            },
+                        ));
+                    }
+                }
+                if !results.videos.is_empty() {
+                    rows = rows.child(
+                        div()
+                            .mt(if results.songs.is_empty() {
+                                s(0.0, scale)
+                            } else {
+                                s(8.0, scale)
+                            })
+                            .text_size(s(11.0, scale))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(c(TEXT_SECONDARY))
+                            .child("VIDEOS"),
+                    );
+                    for (idx, track) in results.videos.iter().enumerate() {
+                        let is_current = current_id == Some(track.id.as_str());
+                        let st = state_entity.clone();
+                        let tr = track.clone();
+                        rows = rows.child(render_track_row(
+                            SharedString::from(format!("gm-search-video-{idx}")),
+                            format!("{}.", idx + 1),
+                            track.title.clone(),
+                            track.artist.clone(),
+                            format_duration(track.duration_secs),
+                            is_current,
+                            scale,
+                            move |cx| {
+                                st.update(cx, |s, cx| s.play_track_with_radio(tr.clone(), cx));
+                            },
+                        ));
+                    }
                 }
                 col = col.child(rows);
             }

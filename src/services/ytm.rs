@@ -8,8 +8,9 @@ use rustypipe::cache::FileStorage;
 use rustypipe::client::{ClientType, RustyPipe};
 use rustypipe::model::{
     AlbumItem as RpAlbum, ArtistItem as RpArtist, AudioFormat, MusicPlaylistItem, Thumbnail,
-    TrackItem as RpTrack,
+    TrackItem as RpTrack, VideoItem as RpVideo,
 };
+use rustypipe::param::search_filter::{ItemType, SearchFilter};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::RwLock;
@@ -18,6 +19,8 @@ use crate::error::YtmError;
 use crate::models::{AlbumItem, ArtistDetail, ArtistItem, SearchResults, Track};
 
 pub const MAX_SEARCH_QUERY_CHARS: usize = 160;
+pub const MIN_YT_VIDEO_DURATION_SECS: u32 = 30;
+pub const MAX_YT_VIDEO_DURATION_SECS: u32 = 15 * 60;
 
 fn is_disallowed_query_char(ch: char) -> bool {
     ch.is_control()
@@ -187,7 +190,11 @@ impl YouTubeMusicService {
         Ok((albums, artists))
     }
 
-    pub async fn search(&self, query_text: &str) -> Result<SearchResults, YtmError> {
+    pub async fn search(
+        &self,
+        query_text: &str,
+        include_youtube_videos: bool,
+    ) -> Result<SearchResults, YtmError> {
         let sanitized = sanitize_search_query(query_text);
         if sanitized.is_empty() {
             return Ok(SearchResults::default());
@@ -195,20 +202,55 @@ impl YouTubeMusicService {
         let trimmed = sanitized.as_str();
 
         let q = self.client.query();
-        let (songs_res, albums_res, playlists_res, artists_res) = tokio::join!(
+        let yt_filter = SearchFilter::new().item_type(ItemType::Video);
+        let (songs_res, albums_res, playlists_res, artists_res, ytm_videos_res, yt_videos_res) = tokio::join!(
             q.music_search_tracks(trimmed),
             q.music_search_albums(trimmed),
             q.music_search_playlists(trimmed, false),
             q.music_search_artists(trimmed),
+            async {
+                if include_youtube_videos {
+                    Some(q.music_search_videos(trimmed).await)
+                } else {
+                    None
+                }
+            },
+            async {
+                if include_youtube_videos {
+                    Some(q.search_filter::<RpVideo, _>(trimmed, &yt_filter).await)
+                } else {
+                    None
+                }
+            },
         );
 
-        let songs = songs_res
-            .map_err(|e| YtmError::Request(e.to_string()))?
-            .items
-            .items
-            .into_iter()
-            .map(map_track)
-            .collect();
+        let ytm_videos: Vec<Track> = ytm_videos_res
+            .and_then(Result::ok)
+            .map(|r| r.items.items.into_iter().filter_map(map_ytm_video).collect())
+            .unwrap_or_default();
+
+        let yt_videos: Vec<Track> = yt_videos_res
+            .and_then(Result::ok)
+            .map(|r| {
+                r.items
+                    .items
+                    .into_iter()
+                    .filter_map(|v| map_yt_video(v, None))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let songs: Vec<Track> = match songs_res {
+            Ok(r) => r.items.items.into_iter().map(map_track).collect(),
+            Err(e) => {
+                if ytm_videos.is_empty() && yt_videos.is_empty() {
+                    return Err(YtmError::Request(e.to_string()));
+                }
+                Vec::new()
+            }
+        };
+
+        let videos = merge_and_dedup_videos(&songs, ytm_videos, yt_videos);
 
         let mut albums: Vec<AlbumItem> = albums_res
             .map(|r| r.items.items.into_iter().map(map_album).collect())
@@ -224,6 +266,7 @@ impl YouTubeMusicService {
 
         Ok(SearchResults {
             songs,
+            videos,
             albums,
             artists,
         })
@@ -464,48 +507,124 @@ impl YouTubeMusicService {
     }
 
     pub async fn fetch_artist_detail(&self, artist_id: &str) -> Result<ArtistDetail, YtmError> {
-        let artist = self
-            .client
-            .query()
-            .music_artist(artist_id, false)
-            .await
-            .map_err(|e| YtmError::Request(e.to_string()))?;
-        let mut tracks: Vec<Track> = artist.tracks.into_iter().map(map_track).collect();
-        dedup_tracks(&mut tracks);
-        let mut albums: Vec<AlbumItem> = artist.albums.into_iter().map(map_album).collect();
-        for pl in artist.playlists {
-            albums.push(map_playlist_item(pl));
+        let q = self.client.query();
+        let ytm_res = q.music_artist(artist_id, false).await;
+        if let Ok(artist) = &ytm_res
+            && (!artist.tracks.is_empty() || !artist.albums.is_empty())
+        {
+            let mut tracks: Vec<Track> = artist.tracks.iter().cloned().map(map_track).collect();
+            dedup_tracks(&mut tracks);
+            let mut albums: Vec<AlbumItem> = artist.albums.iter().cloned().map(map_album).collect();
+            for pl in &artist.playlists {
+                albums.push(map_playlist_item(pl.clone()));
+            }
+            let similar_artists = artist
+                .similar_artists
+                .iter()
+                .cloned()
+                .map(map_artist)
+                .collect();
+            return Ok(ArtistDetail {
+                id: artist.id.clone(),
+                name: artist.name.clone(),
+                thumbnail_url: best_thumbnail(&artist.header_image),
+                description: artist.description.clone(),
+                subscriber_count: artist.subscriber_count,
+                tracks,
+                albums,
+                similar_artists,
+            });
         }
-        let similar_artists = artist
-            .similar_artists
-            .into_iter()
-            .map(map_artist)
-            .collect();
-        Ok(ArtistDetail {
-            id: artist.id,
-            name: artist.name,
-            thumbnail_url: best_thumbnail(&artist.header_image),
-            description: artist.description,
-            subscriber_count: artist.subscriber_count,
-            tracks,
-            albums,
-            similar_artists,
-        })
+
+        match q.channel_videos(artist_id).await {
+            Ok(channel) => {
+                let mut tracks: Vec<Track> = channel
+                    .content
+                    .items
+                    .into_iter()
+                    .filter_map(|v| map_yt_video(v, Some((&channel.name, &channel.id))))
+                    .collect();
+                dedup_tracks(&mut tracks);
+                let description = (!channel.description.trim().is_empty())
+                    .then_some(channel.description);
+                let thumbnail_url =
+                    best_thumbnail(&channel.avatar).or_else(|| best_thumbnail(&channel.banner));
+                Ok(ArtistDetail {
+                    id: channel.id,
+                    name: channel.name,
+                    thumbnail_url,
+                    description,
+                    subscriber_count: channel.subscriber_count,
+                    tracks,
+                    albums: Vec::new(),
+                    similar_artists: Vec::new(),
+                })
+            }
+            Err(ch_err) => {
+                if let Ok(artist) = ytm_res {
+                    let mut tracks: Vec<Track> = artist.tracks.into_iter().map(map_track).collect();
+                    dedup_tracks(&mut tracks);
+                    let mut albums: Vec<AlbumItem> =
+                        artist.albums.into_iter().map(map_album).collect();
+                    for pl in artist.playlists {
+                        albums.push(map_playlist_item(pl));
+                    }
+                    let similar_artists = artist
+                        .similar_artists
+                        .into_iter()
+                        .map(map_artist)
+                        .collect();
+                    Ok(ArtistDetail {
+                        id: artist.id,
+                        name: artist.name,
+                        thumbnail_url: best_thumbnail(&artist.header_image),
+                        description: artist.description,
+                        subscriber_count: artist.subscriber_count,
+                        tracks,
+                        albums,
+                        similar_artists,
+                    })
+                } else {
+                    Err(YtmError::Request(ch_err.to_string()))
+                }
+            }
+        }
     }
 
-    pub async fn fetch_up_next(&self, video_id: &str) -> Result<Vec<Track>, YtmError> {
-        let paginator = self
-            .client
-            .query()
-            .music_radio_track(video_id)
-            .await
-            .map_err(|e| YtmError::Request(e.to_string()))?;
-        Ok(paginator
-            .items
-            .into_iter()
-            .filter(|t| t.id != video_id)
-            .map(map_track)
-            .collect())
+    pub async fn fetch_up_next(
+        &self,
+        video_id: &str,
+        artist_id: Option<&str>,
+    ) -> Result<Vec<Track>, YtmError> {
+        let q = self.client.query();
+        if let Ok(paginator) = q.music_radio_track(video_id).await {
+            let tracks: Vec<Track> = paginator
+                .items
+                .into_iter()
+                .filter(|t| t.id != video_id)
+                .map(map_track)
+                .collect();
+            if !tracks.is_empty() {
+                return Ok(tracks);
+            }
+        }
+
+        if let Some(cid) = artist_id
+            && let Ok(channel) = q.channel_videos(cid).await
+        {
+            let mut tracks: Vec<Track> = channel
+                .content
+                .items
+                .into_iter()
+                .filter_map(|v| map_yt_video(v, Some((&channel.name, &channel.id))))
+                .filter(|t| t.id != video_id)
+                .collect();
+            dedup_tracks(&mut tracks);
+            tracks.truncate(20);
+            return Ok(tracks);
+        }
+
+        Ok(Vec::new())
     }
 
     /// Resolve a fresh audio stream URL on demand since YouTube signed URLs expire.
@@ -871,7 +990,7 @@ async fn resolve_with_yt_dlp(video_id: &str) -> Result<ResolvedStream, YtmError>
         return Err(YtmError::Fallback("invalid video id".to_string()));
     }
 
-    let url = format!("https://music.youtube.com/watch?v={video_id}");
+    let url = format!("https://www.youtube.com/watch?v={video_id}");
     tracing::info!("resolving stream via yt-dlp for {video_id}");
     let mut cmd = tokio::process::Command::new("yt-dlp");
     cmd.args([
@@ -1001,7 +1120,74 @@ fn map_track(item: RpTrack) -> Track {
         year: None,
         duration_secs: item.duration.unwrap_or(0),
         thumbnail_url: best_thumbnail(&item.cover),
+        is_video: false,
     }
+}
+
+fn map_ytm_video(item: RpTrack) -> Option<Track> {
+    if item.duration.unwrap_or(0) == 0 {
+        return None;
+    }
+    let mut track = map_track(item);
+    track.is_video = true;
+    Some(track)
+}
+
+pub(crate) fn is_playable_yt_video(
+    is_live: bool,
+    is_upcoming: bool,
+    is_short: bool,
+    duration: Option<u32>,
+) -> bool {
+    !is_live
+        && !is_upcoming
+        && !is_short
+        && duration.is_some_and(|d| {
+            (MIN_YT_VIDEO_DURATION_SECS..=MAX_YT_VIDEO_DURATION_SECS).contains(&d)
+        })
+}
+
+fn map_yt_video(item: RpVideo, fallback_channel: Option<(&str, &str)>) -> Option<Track> {
+    if !is_playable_yt_video(item.is_live, item.is_upcoming, item.is_short, item.duration) {
+        return None;
+    }
+
+    let (artist, artist_id) = match item.channel {
+        Some(ch) => (ch.name, Some(ch.id)),
+        None => match fallback_channel {
+            Some((name, id)) => (name.to_string(), Some(id.to_string())),
+            None => ("Unknown Artist".to_string(), None),
+        },
+    };
+
+    Some(Track {
+        id: item.id,
+        title: item.name,
+        artist,
+        artist_id,
+        album: None,
+        album_id: None,
+        year: item.publish_date.map(|d| d.year().to_string()),
+        duration_secs: item.duration.unwrap_or(0),
+        thumbnail_url: best_thumbnail(&item.thumbnail),
+        is_video: true,
+    })
+}
+
+pub(crate) fn merge_and_dedup_videos(
+    songs: &[Track],
+    ytm_videos: Vec<Track>,
+    yt_videos: Vec<Track>,
+) -> Vec<Track> {
+    let mut seen: std::collections::HashSet<String> =
+        songs.iter().map(|t| t.id.clone()).collect();
+    let mut out = Vec::with_capacity(ytm_videos.len() + yt_videos.len());
+    for track in ytm_videos.into_iter().chain(yt_videos) {
+        if seen.insert(track.id.clone()) {
+            out.push(track);
+        }
+    }
+    out
 }
 
 fn map_album(item: RpAlbum) -> AlbumItem {
@@ -1213,11 +1399,13 @@ pub(crate) fn score_instrumental_candidate(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_SEARCH_QUERY_CHARS, extract_player_id, extract_signature_timestamp, extract_year,
-        is_safe_video_id, parse_content_range_total, sanitize_search_query,
-        score_instrumental_candidate, upgrade_artwork_url,
+        MAX_SEARCH_QUERY_CHARS, MAX_YT_VIDEO_DURATION_SECS, MIN_YT_VIDEO_DURATION_SECS,
+        extract_player_id, extract_signature_timestamp, extract_year, is_playable_yt_video,
+        is_safe_video_id, map_yt_video, merge_and_dedup_videos, parse_content_range_total,
+        sanitize_search_query, score_instrumental_candidate, upgrade_artwork_url,
     };
     use crate::models::Track;
+    use rustypipe::model::VideoItem as RpVideo;
 
     #[test]
     fn parses_content_range_total_bytes() {
@@ -1275,6 +1463,7 @@ mod tests {
             year: None,
             duration_secs: dur,
             thumbnail_url: None,
+            is_video: false,
         };
         let exact_inst = mk("1", "Song Title (Instrumental)", 201);
         let slowed = mk("2", "Song Title (Slowed + Reverb Instrumental)", 230);
@@ -1313,5 +1502,91 @@ mod tests {
         assert!(!is_safe_video_id("abc&calc.exe"));
         assert!(!is_safe_video_id("abc def"));
         assert!(!is_safe_video_id(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn dedups_videos_against_songs_and_preserves_ytm_priority() {
+        let mk = |id: &str, title: &str, is_video: bool| Track {
+            id: id.to_string(),
+            title: title.to_string(),
+            artist: "Artist".to_string(),
+            artist_id: None,
+            album: None,
+            album_id: None,
+            year: None,
+            duration_secs: 180,
+            thumbnail_url: None,
+            is_video,
+        };
+        let songs = vec![mk("s1", "Official Song", false)];
+        let ytm_videos = vec![
+            mk("s1", "Official Video Dup", true),
+            mk("v1", "YTM Indie Video", true),
+        ];
+        let yt_videos = vec![
+            mk("s1", "YT Song Dup", true),
+            mk("v1", "YT Video Dup", true),
+            mk("v2", "YT Bedroom Demo", true),
+        ];
+
+        let merged = merge_and_dedup_videos(&songs, ytm_videos, yt_videos);
+        let ids: Vec<&str> = merged.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["v1", "v2"]);
+        assert_eq!(merged[0].title, "YTM Indie Video");
+        assert_eq!(merged[1].title, "YT Bedroom Demo");
+    }
+
+    #[test]
+    fn filters_unplayable_shorts_and_out_of_range_yt_videos() {
+        assert!(!is_playable_yt_video(true, false, false, Some(180)));
+        assert!(!is_playable_yt_video(false, true, false, Some(180)));
+        assert!(!is_playable_yt_video(false, false, true, Some(45)));
+        assert!(!is_playable_yt_video(false, false, false, None));
+        assert!(!is_playable_yt_video(
+            false,
+            false,
+            false,
+            Some(MIN_YT_VIDEO_DURATION_SECS - 1)
+        ));
+        assert!(!is_playable_yt_video(
+            false,
+            false,
+            false,
+            Some(MAX_YT_VIDEO_DURATION_SECS + 1)
+        ));
+        assert!(is_playable_yt_video(
+            false,
+            false,
+            false,
+            Some(MIN_YT_VIDEO_DURATION_SECS)
+        ));
+        assert!(is_playable_yt_video(
+            false,
+            false,
+            false,
+            Some(MAX_YT_VIDEO_DURATION_SECS)
+        ));
+
+        let raw_json = serde_json::json!({
+            "id": "indie123",
+            "name": "Bedroom Demo (Prod. Me)",
+            "duration": 195,
+            "thumbnail": [{ "url": "https://i.ytimg.com/vi/indie123/hqdefault.jpg", "width": 480, "height": 360 }],
+            "channel": null,
+            "publish_date": null,
+            "publish_date_txt": null,
+            "view_count": 420,
+            "is_live": false,
+            "is_short": false,
+            "is_upcoming": false
+        });
+        let rp_video: RpVideo = serde_json::from_value(raw_json).expect("deserialize VideoItem");
+        let mapped = map_yt_video(rp_video, Some(("Indie Artist", "UCindie1")))
+            .expect("valid video should map");
+        assert_eq!(mapped.id, "indie123");
+        assert_eq!(mapped.artist, "Indie Artist");
+        assert_eq!(mapped.artist_id.as_deref(), Some("UCindie1"));
+        assert!(mapped.is_video);
+        assert_eq!(mapped.duration_secs, 195);
     }
 }
